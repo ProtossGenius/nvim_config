@@ -680,4 +680,20 @@ return {
       })
     end,
   },
+
+  -- llmoo .oom strongly-typed DSL & oom-lsp IDE plugin
+  {
+    'ProtossGenius/llmoo-nvim',
+    dir = (function()
+      local ws_path = vim.fn.expand('~/workspace/llmoo-nvim')
+      if vim.fn.isdirectory(ws_path) == 1 then
+        return ws_path
+      end
+      return nil
+    end)(),
+    lazy = false,
+    config = function()
+      require('llmoo_nvim').setup()
+    end,
+  },
 }
