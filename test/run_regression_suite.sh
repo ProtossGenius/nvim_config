@@ -46,6 +46,7 @@ run_spec "test/scratchpad_spec.lua"
 run_spec "test/telescope_path_spec.lua"
 run_spec "test/telescope_find_files_spec.lua"
 run_spec "test/java_class_search_spec.lua"
+run_spec "test/majiang_bug_spec.lua"
 
 run_spec "test/java_file_actions_integration.lua"
 run_spec "test/java_elasticsearch_completion_integration.lua"

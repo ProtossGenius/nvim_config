@@ -117,6 +117,9 @@ require('user.java').setup()
 -- SQL IDE enhancements
 require('user.sql_highlight').setup()
 
+-- Majiang interactive Bug workspace (`majiang bug pull` / `:MajiangBugPull`)
+require('user.majiang_bug').setup()
+
 -- Fcitx input method switching (skip if fcitx-remote is not installed)
 if vim.fn.executable('fcitx-remote') == 1 then
   local fcitx_status = ""

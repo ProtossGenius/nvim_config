@@ -1,0 +1,387 @@
+-- Automated headless Neovim regression spec for `user.majiang_bug`
+local mb = require('user.majiang_bug')
+
+local function assert_eq(actual, expected, msg)
+  if actual ~= expected then
+    error(string.format('%s: expected %s, got %s', msg or 'assert_eq', vim.inspect(expected), vim.inspect(actual)))
+  end
+end
+
+local function assert_true(cond, msg)
+  if not cond then
+    error(msg or 'assert_true failed')
+  end
+end
+
+local tmpdir = vim.fn.tempname() .. '_majiang_bug_spec'
+vim.fn.mkdir(tmpdir, 'p')
+
+-- In-memory mock server supporting incremental pull (known -> empty / delta / deletedIds),
+-- batch-detail, detail, message (audience user vs ai), and status (including delete & 403 error simulation)
+local server_bugs = {
+  [101] = {
+    id = 101,
+    revision = 5,
+    title = '崩溃测试工单',
+    description = '#标题不能破坏解析\n第二行描述',
+    severity = 'crash',
+    status = 'in_progress',
+    playerDeleted = false,
+    unreadForAdmin = 2,
+    updatedAt = 2000,
+    createdAt = 1000,
+    messages = {
+      { id = 1, senderName = '玩家A', senderRole = 'player', content = '#开头消息\n详细内容', createdAt = 1500 },
+      { id = 2, senderName = '玩家A', senderRole = 'player', content = '补充一条', createdAt = 1600 },
+    },
+  },
+  [102] = {
+    id = 102,
+    revision = 3,
+    title = '体验建议工单',
+    description = '按钮偏小',
+    severity = 'unfriendly_ux',
+    status = 'open',
+    playerDeleted = false,
+    unreadForAdmin = 0,
+    updatedAt = 3000,
+    createdAt = 1200,
+    messages = {
+      { id = 3, senderName = '玩家B', senderRole = 'player', content = '希望放大', createdAt = 2500 },
+    },
+  },
+  [103] = {
+    id = 103,
+    revision = 1,
+    title = '已删除工单不应拉取',
+    description = 'hidden',
+    severity = 'item_loss',
+    status = 'closed',
+    playerDeleted = true,
+    unreadForAdmin = 0,
+    updatedAt = 4000,
+    createdAt = 1100,
+    messages = {},
+  },
+}
+
+local recorded_calls = {}
+local opened_urls = {}
+local force_next_error = nil
+
+local function make_summary(b)
+  local last_msg_id = 0
+  for _, m in ipairs(b.messages or {}) do
+    if m.id > last_msg_id then
+      last_msg_id = m.id
+    end
+  end
+  return {
+    id = b.id,
+    revision = b.revision,
+    lastMessageId = last_msg_id,
+    messageCount = #(b.messages or {}),
+    title = b.title,
+    description = b.description,
+    severity = b.severity,
+    status = b.status,
+    playerDeleted = b.playerDeleted,
+    unreadForAdmin = b.unreadForAdmin,
+    updatedAt = b.updatedAt,
+    createdAt = b.createdAt,
+  }
+end
+
+local function mock_http(method, url_path, body, cb)
+  table.insert(recorded_calls, { method = method, path = url_path, body = vim.deepcopy(body) })
+  if force_next_error then
+    local err = force_next_error
+    force_next_error = nil
+    cb(err)
+    return
+  end
+
+  if url_path:match('^/api/bugs/list') then
+    local known = (body and body.known) or {}
+    local known_map = {}
+    for _, k in ipairs(known) do
+      known_map[k.id] = k
+    end
+    local deleted_ids = {}
+    for id, _ in pairs(known_map) do
+      local sb = server_bugs[id]
+      if not sb or sb.playerDeleted then
+        table.insert(deleted_ids, id)
+      end
+    end
+    local out_bugs = {}
+    local max_rev = 0
+    for _, sb in pairs(server_bugs) do
+      if sb.revision > max_rev then
+        max_rev = sb.revision
+      end
+      local sum = make_summary(sb)
+      local k = known_map[sb.id]
+      if #known == 0 then
+        table.insert(out_bugs, sum)
+      elseif not k then
+        if not sb.playerDeleted then
+          table.insert(out_bugs, sum)
+        end
+      else
+        if sb.playerDeleted then
+          -- reported via deletedIds
+        elseif sum.revision ~= k.revision or sum.lastMessageId ~= k.lastMessageId then
+          table.insert(out_bugs, sum)
+        end
+      end
+    end
+    cb({
+      ok = true,
+      status = 200,
+      data = {
+        ok = true,
+        bugs = out_bugs,
+        deletedIds = deleted_ids,
+        rev = max_rev,
+        incremental = #known > 0,
+      },
+    })
+    return
+  end
+
+  if url_path:match('^/api/bugs/batch%-detail') then
+    local items = {}
+    for _, id in ipairs((body and body.ids) or {}) do
+      local sb = server_bugs[id]
+      if sb then
+        table.insert(items, { bug = make_summary(sb), messages = vim.deepcopy(sb.messages) })
+      end
+    end
+    cb({ ok = true, status = 200, data = { ok = true, items = items } })
+    return
+  end
+
+  if url_path:match('^/api/bugs/detail') then
+    local id = tonumber(url_path:match('id=(%d+)'))
+    local sb = id and server_bugs[id]
+    if not sb then
+      cb({ ok = false, status = 404, data = { ok = false, message = 'not found' } })
+      return
+    end
+    cb({ ok = true, status = 200, data = { ok = true, bug = make_summary(sb), messages = vim.deepcopy(sb.messages) } })
+    return
+  end
+
+  if url_path:match('^/api/bugs/message') then
+    local sb = server_bugs[body.bugId]
+    local next_id = 100 + #recorded_calls
+    sb.revision = sb.revision + 1
+    sb.updatedAt = sb.updatedAt + 100
+    table.insert(sb.messages, {
+      id = next_id,
+      senderName = body.senderName or 'admin',
+      senderRole = 'admin',
+      audience = body.audience,
+      content = body.content,
+      createdAt = 5000,
+    })
+    cb({ ok = true, status = 200, data = { ok = true, rev = sb.revision } })
+    return
+  end
+
+  if url_path:match('^/api/bugs/status') then
+    local sb = server_bugs[body.bugId]
+    if body.action == 'delete' then
+      server_bugs[body.bugId] = nil
+      cb({ ok = true, status = 200, data = { ok = true, deleted = true, rev = 999 } })
+      return
+    end
+    sb.status = body.action
+    sb.revision = sb.revision + 1
+    cb({ ok = true, status = 200, data = { ok = true, bug = make_summary(sb), rev = sb.revision } })
+    return
+  end
+
+  cb({ ok = false, status = 404, data = nil })
+end
+
+-- 1. Open workspace & verify initial pull filters out playerDeleted (#103), escapes `#` -> `>#`, renders exact headers & sort bars
+local idx_buf = mb.open({
+  dir = tmpdir,
+  web_base = 'http://localhost:7567',
+  http_fn = mock_http,
+  open_url_fn = function(url)
+    table.insert(opened_urls, url)
+  end,
+})
+mb.stop_timers()
+
+local idx_lines = vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false)
+assert_eq(idx_lines[1], '# [按更新时间排序]', 'Top sort bar')
+assert_eq(idx_lines[#idx_lines], '# [按更新时间排序]', 'Bottom sort bar')
+local idx_text = table.concat(idx_lines, '\n')
+assert_true(idx_text:find('#101%[5%] 崩溃测试工单 %[2%*新回复%]') ~= nil, 'Header format with [rev] and [2*新回复]')
+assert_true(idx_text:find('%- %[处理中%] %[浏览器打开%]') ~= nil, 'Status & browser action line')
+assert_true(idx_text:find('>#标题不能破坏解析', 1, true) ~= nil, 'User leading # escaped to >#')
+assert_true(idx_text:find('#103%[', 1, true) == nil, 'Deleted ticket #103 excluded by default')
+-- UpdatedAt sort: #102 (3000) comes before #101 (2000)
+assert_true(idx_text:find('#102%[') < idx_text:find('#101%['), 'Default sort by updatedAt DESC puts #102 before #101')
+
+-- 2. Incremental pull with NO changes returns empty list (zero extra batch-detail call!)
+local calls_before = #recorded_calls
+local inc_empty_res = nil
+mb.sync_incremental({ silent = true }, function(r)
+  inc_empty_res = r
+end)
+assert_true(inc_empty_res and inc_empty_res.ok and inc_empty_res.empty and inc_empty_res.updated == 0, 'Incremental pull with no changes returns empty')
+assert_eq(#recorded_calls, calls_before + 1, 'No batch-detail call when nothing changed')
+
+-- 3. Incremental pull with 1 new message on #102 updates sub-bug title `[1*新回复]` and list reads from sub-bug file
+server_bugs[102].revision = 4
+table.insert(server_bugs[102].messages, {
+  id = 10,
+  senderName = '玩家B',
+  senderRole = 'player',
+  content = '新追问消息',
+  createdAt = 3500,
+})
+mb.sync_incremental({ silent = true })
+local idx_after_msg = table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n')
+assert_true(idx_after_msg:find('#102%[4%] 体验建议工单 %[1%*新回复%]') ~= nil, 'Incremental reply updates title with [1*新回复]')
+
+-- 4. Top sort bar: <Tab> switches to `# [按等级排序]`, `<C-]>` applies sort putting crash #101 before unfriendly_ux #102!
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Tab>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_buf_get_lines(idx_buf, 0, 1, false)[1], '# [按等级排序]', 'Tab toggles top sort bar')
+assert_eq(vim.api.nvim_buf_get_lines(idx_buf, -2, -1, false)[1], '# [按等级排序]', 'Tab syncs bottom sort bar')
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+local sorted_text = table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n')
+assert_true(sorted_text:find('#101%[') < sorted_text:find('#102%['), 'Ctrl+] applies severity sort putting crash #101 first')
+
+-- 5. Status toggle with <Tab> adds [未提交] (yellow highlight), `[c` / `]c` jumps to uncommitted, `<C-]>` on [浏览器打开] opens ?bugId=101
+local row_101 = nil
+for i, l in ipairs(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false)) do
+  if l:match('^#101%[') then
+    row_101 = i
+    break
+  end
+end
+assert_true(row_101 ~= nil, 'Found #101 row')
+vim.api.nvim_win_set_cursor(0, { row_101 + 1, 2 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Tab>', true, false, true), 'x', false)
+local line_101 = vim.api.nvim_buf_get_lines(idx_buf, row_101 - 1, row_101, false)[1]
+assert_true(line_101:find('%[未提交%]') ~= nil, 'Status change appends [未提交]')
+local status_101 = vim.api.nvim_buf_get_lines(idx_buf, row_101, row_101 + 1, false)[1]
+assert_true(status_101:find('%[等待验收%]') ~= nil, 'in_progress cycled to pending_verify (等待验收)')
+
+-- Jump from line 1 using ]c to #101 uncommitted header
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(']c', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_win_get_cursor(0)[1], row_101, ']c jumped to uncommitted #101')
+
+-- Browser open on [浏览器打开]
+local col_open = status_101:find('[浏览器打开]', 1, true)
+vim.api.nvim_win_set_cursor(0, { row_101 + 1, col_open })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Ctrl+] on [浏览器打开] opens web game ?bugId=101')
+
+-- 6. Open sub-page #101 via <C-]>, test `@` reply (audience=user) vs non-`@` reply (audience=ai), error tag, & delete returning to list
+vim.api.nvim_win_set_cursor(0, { row_101, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+local sub_buf = vim.api.nvim_get_current_buf()
+assert_eq(vim.b[sub_buf].majiang_bug_kind, 'detail', 'Opened sub-bug detail buffer')
+assert_eq(vim.b[sub_buf].majiang_bug_id, 101, 'Sub-bug buffer id is 101')
+
+-- Sub-page [在页面中查看]
+local sub_lines = vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false)
+local view_row, view_col = nil, nil
+for i, l in ipairs(sub_lines) do
+  local c = l:find('[在页面中查看]', 1, true)
+  if c then
+    view_row, view_col = i, c
+    break
+  end
+end
+assert_true(view_row ~= nil, 'Sub-page contains [在页面中查看]')
+vim.api.nvim_win_set_cursor(0, { view_row, view_col })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Sub-page [在页面中查看] opens ?bugId=101')
+
+-- Simulate network error on reply submit -> appends red `[网络失败]` right after `### 在下面填写你的回复`
+vim.api.nvim_buf_set_lines(sub_buf, view_row, -1, false, { '@已修复请验收' })
+force_next_error = { ok = false, status = 0, data = nil, err = 'network_unreachable' }
+mb.submit_sub_bug_reply_and_status(sub_buf, 101)
+local after_fail_lines = vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false)
+assert_true(
+  table.concat(after_fail_lines, '\n'):find('### 在下面填写你的回复 %[网络失败%]') ~= nil,
+  'Failed submit appends [网络失败] after reply marker'
+)
+
+-- Simulate 403 error -> shows specific reason `[权限不足]`
+force_next_error = { ok = false, status = 403, data = { ok = false, message = '权限不足' } }
+mb.submit_sub_bug_reply_and_status(sub_buf, 101)
+local after_403_lines = vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false)
+assert_true(
+  table.concat(after_403_lines, '\n'):find('### 在下面填写你的回复 %[权限不足%]') ~= nil,
+  '403 error appends specific reason [权限不足]'
+)
+
+-- Retry same `@` reply successfully -> audience === 'user', clears failure tag & [未提交]!
+mb.submit_sub_bug_reply_and_status(sub_buf, 101)
+local msg_call = nil
+for i = #recorded_calls, 1, -1 do
+  if recorded_calls[i].path:match('/api/bugs/message') then
+    msg_call = recorded_calls[i]
+    break
+  end
+end
+assert_true(msg_call ~= nil, 'Sent /api/bugs/message')
+assert_eq(msg_call.body.audience, 'user', 'Leading @ sends reply to player (audience=user)')
+assert_eq(msg_call.body.content, '已修复请验收', 'Leading @ stripped cleanly for player reply')
+
+-- Non-@ reply -> audience === 'ai'
+sub_lines = vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false)
+local reply_status_row = nil
+for i, l in ipairs(sub_lines) do
+  if l:find('[在页面中查看]', 1, true) then
+    reply_status_row = i
+    break
+  end
+end
+vim.api.nvim_buf_set_lines(sub_buf, reply_status_row, -1, false, { '内部排查备注' })
+mb.submit_sub_bug_reply_and_status(sub_buf, 101)
+for i = #recorded_calls, 1, -1 do
+  if recorded_calls[i].path:match('/api/bugs/message') then
+    msg_call = recorded_calls[i]
+    break
+  end
+end
+assert_eq(msg_call.body.audience, 'ai', 'Non-@ reply sends internal AI/admin note (audience=ai)')
+
+-- Press `-` to return to bug list
+vim.api.nvim_feedkeys('-', 'x', false)
+assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Pressing - returns to index bug list')
+
+-- Open #102, cycle status to `delete`, submit -> deletes local file/buf and returns to index!
+mb.open_bug_buffer(102)
+local sub_102 = vim.api.nvim_get_current_buf()
+local rt = mb._get_runtime()
+rt.state.bugs['102'].dirty_status = 'delete'
+mb.submit_sub_bug_reply_and_status(sub_102, 102)
+assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Delete returns to index bug list')
+assert_eq(vim.fn.filereadable(vim.fs.joinpath(tmpdir, 'bugs', 'bug_102.md')), 0, 'Deleted bug file removed from disk')
+assert_true(not vim.api.nvim_buf_is_valid(sub_102), 'Deleted bug buffer removed from nvim')
+
+-- Verify highlights exist (Yellow bg for uncommitted, Red bg for new reply & submit fail)
+local hl_uncom = vim.api.nvim_get_hl(0, { name = 'MajiangBugUncommitted' })
+local hl_new = vim.api.nvim_get_hl(0, { name = 'MajiangBugNewReply' })
+local hl_fail = vim.api.nvim_get_hl(0, { name = 'MajiangBugSubmitFail' })
+assert_true(hl_uncom.bg ~= nil and hl_uncom.fg ~= nil and hl_uncom.bold == true, 'MajiangBugUncommitted highlight configured')
+assert_true(hl_new.bg ~= nil and hl_new.fg ~= nil and hl_new.bold == true, 'MajiangBugNewReply highlight configured')
+assert_true(hl_fail.bg ~= nil and hl_fail.fg ~= nil and hl_fail.bold == true, 'MajiangBugSubmitFail highlight configured')
+
+-- Cleanup
+mb.stop_timers()
+vim.fn.delete(tmpdir, 'rf')
+print('majiang_bug_spec: ALL CHECKS PASSED!')
