@@ -193,10 +193,16 @@ vim.api.nvim_feedkeys('=', 'x', false)
 assert_eq(select(1, get_sign_on_bug(202)), '☑', 'Pressing = inside #202 status line checks left sign box')
 assert_true(vim.api.nvim_buf_get_lines(fix_buf, 0, 1, false)[1]:find('已选 2 个', 1, true) ~= nil, 'Top bar shows 2 selected bugs')
 
--- Pressing <CR> on help/sort bar stays on fix list; pressing <CR> inside bug #201 range opens #201 detail and `-` returns cleanly!
+-- Pressing <CR> on help/sort bar stays on fix list; Alt+n/p jumps between adjacent bug titles (#202 <-> #201); pressing <CR> inside bug #201 range opens #201 detail and `-` returns cleanly!
 vim.api.nvim_win_set_cursor(0, { 2, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 assert_eq(vim.api.nvim_get_current_buf(), fix_buf, 'Enter on help line stays in fix list')
+
+vim.api.nvim_win_set_cursor(0, { row202, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<M-n>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_win_get_cursor(0)[1], row201, 'Alt+n in fix mode jumps down from #202 header to #201 header')
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<M-p>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_win_get_cursor(0)[1], row202, 'Alt+p in fix mode jumps up from #201 header to #202 header')
 
 vim.api.nvim_win_set_cursor(0, { row201 + 2, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
@@ -345,11 +351,11 @@ fix.set_hooks({
   end,
 })
 
--- Move cursor to [AI分析] on row 1 and press <C-]> -> opens Analysis Conversation Picker!
+-- Move cursor to [AI分析] on row 1 and press <CR> (Enter works on buttons too!) -> opens Analysis Conversation Picker!
 local top_line = vim.api.nvim_buf_get_lines(fix_buf, 0, 1, false)[1]
 local ai_col = top_line:find('[AI分析]', 1, true)
 vim.api.nvim_win_set_cursor(0, { 1, ai_col })
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 
 -- Picker is now active! Cursor starts on bottom (`conv-last-ana`). Test `x` -> `c` (cancel), then move up to `conv-old-1` (row 1) -> `x` -> `x` (delete)!
 vim.api.nvim_feedkeys('x', 'x', false)

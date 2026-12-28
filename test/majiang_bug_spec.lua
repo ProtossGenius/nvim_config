@@ -222,7 +222,7 @@ assert_eq(idx_lines[1], '# [按更新时间排序]', 'Top sort bar')
 assert_eq(idx_lines[#idx_lines], '# [按更新时间排序]', 'Bottom sort bar')
 local idx_text = table.concat(idx_lines, '\n')
 assert_true(idx_text:find('#101%[5%] 崩溃测试工单 %[2%*新回复%]') ~= nil, 'Header format with [rev] and [2*新回复]')
-assert_true(idx_text:find('%- %[处理中%] %[浏览器打开%]') ~= nil, 'Status & browser action line')
+assert_true(idx_text:find('%- %[处理中%] %[浏览器打开%] %[跳进游戏画面%]') ~= nil, 'Status, browser & jump-scene action line')
 assert_true(idx_text:find('>#标题不能破坏解析', 1, true) ~= nil, 'User leading # escaped to >#')
 assert_true(idx_text:find('#103%[', 1, true) == nil, 'Deleted ticket #103 excluded by default')
 -- UpdatedAt sort: #102 (3000) comes before #101 (2000)
@@ -250,14 +250,14 @@ mb.sync_incremental({ silent = true })
 local idx_after_msg = table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n')
 assert_true(idx_after_msg:find('#102%[4%] 体验建议工单 %[1%*新回复%]') ~= nil, 'Incremental reply updates title with [1*新回复]')
 
--- 4. Top sort bar: <Tab> switches to `# [按等级排序]`, `<C-]>` applies sort putting crash #101 before unfriendly_ux #102!
+-- 4. Top sort bar: <Tab> switches to `# [按等级排序]`, `<CR>` (and `<C-]>`) applies sort putting crash #101 before unfriendly_ux #102!
 vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<Tab>', true, false, true), 'x', false)
 assert_eq(vim.api.nvim_buf_get_lines(idx_buf, 0, 1, false)[1], '# [按等级排序]', 'Tab toggles top sort bar')
 assert_eq(vim.api.nvim_buf_get_lines(idx_buf, -2, -1, false)[1], '# [按等级排序]', 'Tab syncs bottom sort bar')
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 local sorted_text = table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n')
-assert_true(sorted_text:find('#101%[') < sorted_text:find('#102%['), 'Ctrl+] applies severity sort putting crash #101 first')
+assert_true(sorted_text:find('#101%[') < sorted_text:find('#102%['), 'Enter on sort bar applies severity sort putting crash #101 first')
 
 -- 5. Status toggle with <Tab> adds [未提交] (yellow highlight), `[c` / `]c` jumps to uncommitted, `<C-]>` on [浏览器打开] opens ?bugId=101
 local row_101 = nil
@@ -280,17 +280,34 @@ vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(']c', true, false, true), 'x', false)
 assert_eq(vim.api.nvim_win_get_cursor(0)[1], row_101, ']c jumped to uncommitted #101')
 
--- Browser open on [浏览器打开]
+-- Alt+n / Alt+p jump to adjacent bug headers (#101 -> #102 -> #101)
+local row_102 = nil
+for i, l in ipairs(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false)) do
+  if l:match('^#102%[') then
+    row_102 = i
+    break
+  end
+end
+assert_true(row_102 ~= nil and row_102 > row_101, 'Found #102 row below #101')
+vim.api.nvim_win_set_cursor(0, { row_101, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<M-n>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_win_get_cursor(0)[1], row_102, 'Alt+n jumped down from #101 header to #102 header')
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<M-p>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_win_get_cursor(0)[1], row_101, 'Alt+p jumped up from #102 header back to #101 header')
+
+-- Browser open on [浏览器打开] via <CR> AND jump game scene on [跳进游戏画面] via <CR>
 local col_open = status_101:find('[浏览器打开]', 1, true)
 vim.api.nvim_win_set_cursor(0, { row_101 + 1, col_open })
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
-assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Ctrl+] on [浏览器打开] opens web game ?bugId=101')
-
--- Pressing <CR> on sort bar stays on index; pressing <CR> inside bug #101 range (description line) opens bug #101 detail directly!
-vim.api.nvim_win_set_cursor(0, { 1, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
-assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Enter on sort bar stays in index list')
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Enter on [浏览器打开] opens web game ?bugId=101')
 
+local col_jump = status_101:find('[跳进游戏画面]', 1, true)
+assert_true(col_jump ~= nil, 'List status line contains [跳进游戏画面]')
+vim.api.nvim_win_set_cursor(0, { row_101 + 1, col_jump })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101&jumpScene=1', 'Enter on [跳进游戏画面] opens ?bugId=101&jumpScene=1')
+
+-- Pressing <CR> inside bug #101 range (description line) opens bug #101 detail directly!
 vim.api.nvim_win_set_cursor(0, { row_101 + 2, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 local sub_buf_cr = vim.api.nvim_get_current_buf()
@@ -306,20 +323,51 @@ local sub_buf = vim.api.nvim_get_current_buf()
 assert_eq(vim.b[sub_buf].majiang_bug_kind, 'detail', 'Opened sub-bug detail buffer')
 assert_eq(vim.b[sub_buf].majiang_bug_id, 101, 'Sub-bug buffer id is 101')
 
--- Sub-page [在页面中查看]
+-- Sub-page [在页面中查看] & [跳进游戏画面] both work via <CR> and <C-]>
 local sub_lines = vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false)
-local view_row, view_col = nil, nil
+local view_row, view_col, jump_col = nil, nil, nil
 for i, l in ipairs(sub_lines) do
   local c = l:find('[在页面中查看]', 1, true)
   if c then
     view_row, view_col = i, c
+    jump_col = l:find('[跳进游戏画面]', 1, true)
     break
   end
 end
-assert_true(view_row ~= nil, 'Sub-page contains [在页面中查看]')
+assert_true(view_row ~= nil and jump_col ~= nil, 'Sub-page reply status line contains [在页面中查看] and [跳进游戏画面]')
+
+-- Strict upper read-only enforcement on Bug detail page: ONLY bottom reply area is editable!
+local upper_snapshot = vim.api.nvim_buf_get_lines(sub_buf, 0, view_row, false)
+-- Try deleting header line (dd), deleting char in description (x), deleting reply marker (dd), and opening line above first reply line (O)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys('dd', 'x', false)
+vim.api.nvim_win_set_cursor(0, { 3, 0 })
+vim.api.nvim_feedkeys('x', 'x', false)
+vim.api.nvim_win_set_cursor(0, { view_row - 1, 0 })
+vim.api.nvim_feedkeys('dd', 'x', false)
+vim.api.nvim_win_set_cursor(0, { view_row + 1, 0 })
+vim.api.nvim_feedkeys('O', 'x', false)
+local upper_after_keys = vim.api.nvim_buf_get_lines(sub_buf, 0, view_row, false)
+assert_eq(table.concat(upper_after_keys, '\n'), table.concat(upper_snapshot, '\n'), 'Normal-mode dd/x/O cannot edit upper read-only area')
+
+-- Even ex `:1,2d` mutation triggers Layer 1 auto-restore preserving upper read-only lines verbatim!
+vim.cmd('1,2delete _')
+vim.api.nvim_exec_autocmds('TextChanged', { buffer = sub_buf })
+local upper_after_ex = vim.api.nvim_buf_get_lines(sub_buf, 0, view_row, false)
+assert_eq(table.concat(upper_after_ex, '\n'), table.concat(upper_snapshot, '\n'), 'Layer 1 TextChanged restores upper read-only lines after :1,2d')
+
+-- Insert-mode <BS> at start of first reply line cannot delete/merge into protected status line!
+vim.api.nvim_win_set_cursor(0, { view_row + 1, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('i<BS><Esc>', true, false, true), 'x', false)
+local upper_after_bs = vim.api.nvim_buf_get_lines(sub_buf, 0, view_row, false)
+assert_eq(table.concat(upper_after_bs, '\n'), table.concat(upper_snapshot, '\n'), 'Insert-mode <BS> at reply start cannot modify status line')
+
 vim.api.nvim_win_set_cursor(0, { view_row, view_col })
-vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
-assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Sub-page [在页面中查看] opens ?bugId=101')
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Enter on sub-page [在页面中查看] opens ?bugId=101')
+vim.api.nvim_win_set_cursor(0, { view_row, jump_col })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101&jumpScene=1', 'Enter on sub-page [跳进游戏画面] opens ?bugId=101&jumpScene=1')
 
 -- Simulate network error on reply submit -> appends red `[网络失败]` right after `### 在下面填写你的回复`
 vim.api.nvim_buf_set_lines(sub_buf, view_row, -1, false, { '@已修复请验收' })
@@ -393,6 +441,47 @@ local hl_fail = vim.api.nvim_get_hl(0, { name = 'MajiangBugSubmitFail' })
 assert_true(hl_uncom.bg ~= nil and hl_uncom.fg ~= nil and hl_uncom.bold == true, 'MajiangBugUncommitted highlight configured')
 assert_true(hl_new.bg ~= nil and hl_new.fg ~= nil and hl_new.bold == true, 'MajiangBugNewReply highlight configured')
 assert_true(hl_fail.bg ~= nil and hl_fail.fg ~= nil and hl_fail.bold == true, 'MajiangBugSubmitFail highlight configured')
+
+-- Verify multi-page pagination & Ctrl+r unsticking a wedged sync_in_flight!
+local paged_offsets = {}
+local rt_pg = mb._get_runtime()
+rt_pg.sync_in_flight = true -- simulate a previously wedged sync
+rt_pg.http_fn = function(_, url_path, body, cb)
+  if url_path:match('^/api/bugs/list') then
+    local off = (body and body.offset) or 0
+    local lim = (body and body.limit) or 2
+    table.insert(paged_offsets, off)
+    local page_bugs = {}
+    if off == 0 then
+      table.insert(page_bugs, { id = 301, revision = 1, title = '分页1工单', description = 'p1', severity = 'open', status = 'open', updatedAt = 5000, createdAt = 4000 })
+      table.insert(page_bugs, { id = 302, revision = 1, title = '分页1工单B', description = 'p1b', severity = 'open', status = 'open', updatedAt = 4900, createdAt = 4000 })
+    elseif off == 2 then
+      table.insert(page_bugs, { id = 303, revision = 1, title = '分页2工单', description = 'p2', severity = 'open', status = 'open', updatedAt = 4800, createdAt = 4000 })
+      table.insert(page_bugs, { id = 304, revision = 1, title = '分页2工单B', description = 'p2b', severity = 'open', status = 'open', updatedAt = 4700, createdAt = 4000 })
+    else
+      table.insert(page_bugs, { id = 305, revision = 1, title = '分页3工单', description = 'p3', severity = 'open', status = 'open', updatedAt = 4600, createdAt = 4000 })
+    end
+    cb({ ok = true, status = 200, data = { ok = true, bugs = page_bugs, deletedIds = {}, rev = 999, totalCount = 5, limit = lim, offset = off } })
+    return
+  end
+  if url_path:match('^/api/bugs/batch%-detail') then
+    cb({ ok = true, status = 200, data = { ok = true, items = {} } })
+    return
+  end
+  cb({ ok = false, status = 404, data = nil })
+end
+local paged_res = nil
+mb.sync_incremental({ force = true, full = true, page_limit = 2, silent = false }, function(r)
+  paged_res = r
+end)
+assert_true(paged_res and paged_res.ok, 'Force refresh overrides wedged sync_in_flight and succeeds')
+assert_eq(paged_res.pages, 3, 'Paginated pull reports 3 total pages (5 items / limit 2)')
+assert_eq(paged_res.fetched_pages, 3, 'Paginated pull fetched all 3 pages')
+assert_eq(#paged_offsets, 3, 'Requested offsets 0, 2, 4')
+assert_eq(paged_offsets[1], 0, 'Page 1 offset=0')
+assert_eq(paged_offsets[2], 2, 'Page 2 offset=2')
+assert_eq(paged_offsets[3], 4, 'Page 3 offset=4')
+assert_eq(rt_pg.sync_in_flight, false, 'sync_in_flight cleanly cleared after pagination')
 
 -- Cleanup
 mb.stop_timers()

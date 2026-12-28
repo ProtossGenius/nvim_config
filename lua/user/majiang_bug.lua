@@ -18,8 +18,10 @@ local NS = vim.api.nvim_create_namespace('majiang_bug_hl')
 local REPLY_MARKER = '### 在下面填写你的回复'
 local OPEN_BROWSER_TAG = '[浏览器打开]'
 local VIEW_IN_PAGE_TAG = '[在页面中查看]'
+local JUMP_GAME_SCENE_TAG = '[跳进游戏画面]'
 local AI_ANALYZE_TAG = '[AI分析]'
-local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Tab 切换状态或排序；回车或 Ctrl+] 打开详情（[浏览器打开] 处按 Ctrl+] 打开网页）；光标移至 [AI分析] 按 Ctrl+] 启动 AI 分析；Ctrl+Enter 提交状态；[c/]c 跳转未提交；Ctrl+r 刷新。'
+local DEFAULT_PAGE_LIMIT = 50
+local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter 提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
 local FIX_STATUS_HELP_LINE = '> 状态说明：[待确认]玩家新提交待主人确认 | [待处理]已确认待排查 | [等待修复]已定位待修复 | [处理中]正在修复中 | [等待验收]已修复待验收 | [已验收]验收通过 | [已关闭]无需修复/已归档 | [delete]永久删除工单'
 
 local STATUS_CYCLE = {
@@ -72,6 +74,10 @@ local runtime = {
   web_base = 'http://localhost:7567',
   state = nil,
   sync_in_flight = false,
+  sync_seq = 0,
+  sync_started_at = 0,
+  last_page_count = 1,
+  last_total_count = 0,
   poll_in_flight = false,
   timer_1s = nil,
   timer_10s = nil,
@@ -298,12 +304,12 @@ end
 
 function M.format_status_list_line(meta)
   local lbl = M.status_to_label(M.effective_status_key(meta))
-  return string.format('- [%s] %s', lbl, OPEN_BROWSER_TAG)
+  return string.format('- [%s] %s %s', lbl, OPEN_BROWSER_TAG, JUMP_GAME_SCENE_TAG)
 end
 
 function M.format_reply_status_line(meta)
   local lbl = M.status_to_label(M.effective_status_key(meta))
-  return string.format('[%s] %s', lbl, VIEW_IN_PAGE_TAG)
+  return string.format('[%s] %s %s', lbl, VIEW_IN_PAGE_TAG, JUMP_GAME_SCENE_TAG)
 end
 
 function M.format_reply_marker_line(fail_reason)
@@ -399,6 +405,9 @@ function M.parse_bug_file_for_list(filepath)
     return nil
   end
   local status_line = lines[2]
+  if status_line:find(OPEN_BROWSER_TAG, 1, true) and not status_line:find(JUMP_GAME_SCENE_TAG, 1, true) then
+    status_line = status_line .. ' ' .. JUMP_GAME_SCENE_TAG
+  end
   local desc_lines = {}
   for i = 3, #lines do
     local l = lines[i]
@@ -521,6 +530,11 @@ function M.setup_highlights()
     underline = true,
     bold = true,
   })
+  vim.api.nvim_set_hl(0, 'MajiangBugJumpScene', {
+    fg = '#38bdf8',
+    underline = true,
+    bold = true,
+  })
   vim.api.nvim_set_hl(0, 'MajiangBugSortBar', {
     fg = '#fde047',
     bold = true,
@@ -600,6 +614,7 @@ function M.apply_buffer_highlights(bufnr)
         vim.api.nvim_buf_set_extmark(bufnr, NS, row0, s - 1, { end_col = e, hl_group = grp, priority = 190 })
       end
       hl_pattern(row0, line, '%[浏览器打开%]', 'MajiangBugAction')
+      hl_pattern(row0, line, '%[跳进游戏画面%]', 'MajiangBugJumpScene')
     elseif line:sub(1, #REPLY_MARKER) == REPLY_MARKER then
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
         end_col = #REPLY_MARKER,
@@ -621,6 +636,7 @@ function M.apply_buffer_highlights(bufnr)
         vim.api.nvim_buf_set_extmark(bufnr, NS, row0, s - 1, { end_col = e, hl_group = grp, priority = 190 })
       end
       hl_pattern(row0, line, '%[在页面中查看%]', 'MajiangBugAction')
+      hl_pattern(row0, line, '%[跳进游戏画面%]', 'MajiangBugJumpScene')
     end
   end
 end
@@ -629,13 +645,24 @@ end
 -- HTTP Transport (async via vim.system curl, with automatic fallback across local tunnel / 7567 / remote)
 -- ==========================
 local function get_api_candidates()
-  if runtime.api_base and runtime.api_base ~= '' then
-    return { runtime.api_base }
-  end
   if vim.env.MAJIANG_BUG_API_BASE and vim.env.MAJIANG_BUG_API_BASE ~= '' then
     return { vim.env.MAJIANG_BUG_API_BASE }
   end
-  return DEFAULT_API_CANDIDATES
+  local out = {}
+  local seen = {}
+  local function push(u)
+    if u and u ~= '' and not seen[u] then
+      seen[u] = true
+      table.insert(out, u)
+    end
+  end
+  if runtime.api_base and runtime.api_base ~= '' then
+    push(runtime.api_base)
+  end
+  for _, c in ipairs(DEFAULT_API_CANDIDATES) do
+    push(c)
+  end
+  return out
 end
 
 local function format_http_error(res)
@@ -688,8 +715,10 @@ local function http_request_async(method, url_path, body, cb)
     local cmd = {
       'curl',
       '-sS',
+      '--connect-timeout',
+      '3',
       '-m',
-      '12',
+      '10',
       '-w',
       '\n%{http_code}',
       '-X',
@@ -762,6 +791,24 @@ local function open_browser_for_bug(id)
   return url
 end
 
+local function open_game_scene_for_bug(id)
+  local web_base = (runtime.web_base or 'http://localhost:7567'):gsub('/+$', '')
+  local url = string.format('%s/?bugId=%d&jumpScene=1', web_base, tonumber(id))
+  if runtime.open_url_fn then
+    runtime.open_url_fn(url)
+    return url
+  end
+  local opener = vim.fn.has('macunix') == 1 and 'open' or 'xdg-open'
+  vim.system({ opener, url }, { detach = true })
+  vim.notify('已在浏览器跳进游戏画面：' .. url, vim.log.levels.INFO)
+  return url
+end
+
+local function echo_status_msg(msg, hl)
+  pcall(vim.api.nvim_echo, { { tostring(msg or ''), hl or 'ModeMsg' } }, false, {})
+  pcall(vim.cmd, 'redraw')
+end
+
 -- ==========================
 -- Buffer Helpers (Preserve Cursor & Drafts Seamlessly)
 -- ==========================
@@ -827,6 +874,29 @@ local function set_buf_lines_preserving_cursor(bufnr, new_lines, make_modifiable
   M.apply_buffer_highlights(bufnr)
 end
 
+local function snapshot_detail_readonly_prefix(bufnr, lines)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  local src = lines or vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local marker_idx = nil
+  for i, l in ipairs(src) do
+    if l:sub(1, #REPLY_MARKER) == REPLY_MARKER then
+      marker_idx = i
+      break
+    end
+  end
+  if not marker_idx then
+    return
+  end
+  local prefix = {}
+  local end_idx = math.min(#src, marker_idx + 1)
+  for i = 1, end_idx do
+    table.insert(prefix, src[i])
+  end
+  vim.b[bufnr].majiang_bug_ro_prefix = prefix
+end
+
 local function write_bug_file_and_refresh_buf(id, opts)
   opts = opts or {}
   local dir = runtime.dir
@@ -855,6 +925,7 @@ local function write_bug_file_and_refresh_buf(id, opts)
   write_file(fp, table.concat(lines, '\n') .. '\n')
   if existing_buf and vim.api.nvim_buf_is_valid(existing_buf) then
     set_buf_lines_preserving_cursor(existing_buf, lines, true)
+    snapshot_detail_readonly_prefix(existing_buf, lines)
   end
 end
 
@@ -909,7 +980,9 @@ end
 
 function M.sync_incremental(opts, cb)
   opts = opts or {}
-  if runtime.sync_in_flight then
+  local now_ms = uv.now()
+  local stale_flight = runtime.sync_in_flight and ((now_ms - (runtime.sync_started_at or 0)) > 20000)
+  if runtime.sync_in_flight and not opts.force and not stale_flight then
     if cb then
       cb({ ok = true, skipped = true })
     end
@@ -924,59 +997,39 @@ function M.sync_incremental(opts, cb)
     return
   end
 
+  runtime.sync_seq = (runtime.sync_seq or 0) + 1
+  local my_seq = runtime.sync_seq
   runtime.sync_in_flight = true
+  runtime.sync_started_at = now_ms
+
+  local page_limit = math.max(1, tonumber(opts.page_limit) or DEFAULT_PAGE_LIMIT)
   local known = opts.full and {} or build_known_cursors(st)
-  http_request_async('POST', '/api/bugs/list?scope=admin&status=all&offset=0&limit=200', {
-    scope = 'admin',
-    status = 'all',
-    offset = 0,
-    limit = 200,
-    known = known,
-  }, function(res)
-    if not res.ok or type(res.data) ~= 'table' or not res.data.ok then
-      runtime.sync_in_flight = false
-      local reason = format_http_error(res)
-      if not opts.silent then
-        vim.notify('[majiang bug] 拉取列表失败：' .. reason, vim.log.levels.ERROR)
-      end
-      if cb then
-        cb({ ok = false, err = reason })
-      end
+  local changed = false
+  local deleted_seen = {}
+  local deleted_count = 0
+  local active_changed_ids = {}
+  local summary_by_id = {}
+  local total_count = 0
+  local total_pages = 1
+  local fetched_pages = 0
+
+  local function finish_sync(res_obj)
+    if my_seq ~= runtime.sync_seq then
       return
     end
-
-    local data = res.data
-    local rev = tonumber(data.rev) or st.rev
-    if rev > st.rev then
-      st.rev = rev
+    runtime.sync_in_flight = false
+    if cb then
+      cb(res_obj)
     end
+  end
 
-    local changed = false
-    local deleted_ids = type(data.deletedIds) == 'table' and data.deletedIds or {}
-    for _, did in ipairs(deleted_ids) do
-      if st.bugs[tostring(did)] then
-        delete_local_bug(did)
-        changed = true
-      end
-    end
+  if not opts.silent then
+    echo_status_msg('[majiang bug] 正在拉取 Bug 列表：第 1/? 页...')
+  end
 
-    local returned_bugs = type(data.bugs) == 'table' and data.bugs or {}
-    local active_changed_ids = {}
-    local summary_by_id = {}
-
-    for _, b in ipairs(returned_bugs) do
-      local id = tonumber(b.id)
-      if id and id > 0 then
-        if b.playerDeleted then
-          if st.bugs[tostring(id)] then
-            delete_local_bug(id)
-            changed = true
-          end
-        else
-          summary_by_id[id] = b
-          table.insert(active_changed_ids, id)
-        end
-      end
+  local function finalize_pages()
+    if my_seq ~= runtime.sync_seq then
+      return
     end
 
     -- Also if non-incremental full pull (known was empty), remove stale local bugs not in full non-deleted response
@@ -993,21 +1046,51 @@ function M.sync_incremental(opts, cb)
       end
     end
 
+    local local_total = 0
+    for _ in pairs(st.bugs) do
+      local_total = local_total + 1
+    end
+    local display_total = total_count > 0 and total_count or local_total
+    runtime.last_page_count = math.max(1, total_pages)
+    runtime.last_total_count = display_total
+
     if #active_changed_ids == 0 then
       if changed or opts.force_render then
         save_state(dir, st)
         M.rebuild_index_from_files()
       end
-      runtime.sync_in_flight = false
-      if cb then
-        cb({ ok = true, updated = 0, deleted = #deleted_ids, empty = true })
+      if not opts.silent then
+        if deleted_count > 0 then
+          echo_status_msg(
+            string.format('[majiang bug] ✅ 刷新完成：共 %d 页（%d 条），更新 0 条，删除 %d 条', total_pages, display_total, deleted_count),
+            'MoreMsg'
+          )
+        else
+          echo_status_msg(
+            string.format('[majiang bug] ✅ 刷新完成：共 %d 页（%d 条），已是最新', total_pages, display_total),
+            'MoreMsg'
+          )
+        end
       end
+      finish_sync({
+        ok = true,
+        updated = 0,
+        deleted = deleted_count,
+        pages = total_pages,
+        fetched_pages = fetched_pages,
+        total = display_total,
+        empty = true,
+      })
       return
     end
 
     -- Fetch full messages in batch (chunks of 40)
     local detail_by_id = {}
-    local function fetch_chunk(start_i)
+    local total_chunks = math.max(1, math.ceil(#active_changed_ids / 40))
+    local function fetch_chunk(start_i, chunk_idx)
+      if my_seq ~= runtime.sync_seq then
+        return
+      end
       if start_i > #active_changed_ids then
         -- Apply updates to state & write each changed bug_<id>.md
         for _, id in ipairs(active_changed_ids) do
@@ -1061,11 +1144,39 @@ function M.sync_incremental(opts, cb)
 
         save_state(dir, st)
         M.rebuild_index_from_files()
-        runtime.sync_in_flight = false
-        if cb then
-          cb({ ok = true, updated = #active_changed_ids, deleted = #deleted_ids })
+        local final_local = 0
+        for _ in pairs(st.bugs) do
+          final_local = final_local + 1
         end
+        local final_total = total_count > 0 and total_count or final_local
+        runtime.last_total_count = final_total
+        if not opts.silent then
+          echo_status_msg(
+            string.format(
+              '[majiang bug] ✅ 刷新完成：共 %d 页（%d 条），更新 %d 条，删除 %d 条',
+              total_pages,
+              final_total,
+              #active_changed_ids,
+              deleted_count
+            ),
+            'MoreMsg'
+          )
+        end
+        finish_sync({
+          ok = true,
+          updated = #active_changed_ids,
+          deleted = deleted_count,
+          pages = total_pages,
+          fetched_pages = fetched_pages,
+          total = final_total,
+        })
         return
+      end
+
+      if not opts.silent and total_chunks > 1 then
+        echo_status_msg(
+          string.format('[majiang bug] 正在拉取工单详情：第 %d/%d 批（共 %d 条变更）...', chunk_idx, total_chunks, #active_changed_ids)
+        )
       end
 
       local chunk = {}
@@ -1076,6 +1187,9 @@ function M.sync_incremental(opts, cb)
         scope = 'admin',
         ids = chunk,
       }, function(dres)
+        if my_seq ~= runtime.sync_seq then
+          return
+        end
         if dres.ok and type(dres.data) == 'table' and type(dres.data.items) == 'table' then
           for _, item in ipairs(dres.data.items) do
             local bid = item and item.bug and tonumber(item.bug.id)
@@ -1084,12 +1198,96 @@ function M.sync_incremental(opts, cb)
             end
           end
         end
-        fetch_chunk(start_i + 40)
+        fetch_chunk(start_i + 40, chunk_idx + 1)
       end)
     end
 
-    fetch_chunk(1)
-  end)
+    fetch_chunk(1, 1)
+  end
+
+  local function fetch_page(page_idx, offset)
+    if my_seq ~= runtime.sync_seq then
+      return
+    end
+    local url = string.format('/api/bugs/list?scope=admin&status=all&offset=%d&limit=%d', offset, page_limit)
+    http_request_async('POST', url, {
+      scope = 'admin',
+      status = 'all',
+      offset = offset,
+      limit = page_limit,
+      known = known,
+    }, function(res)
+      if my_seq ~= runtime.sync_seq then
+        return
+      end
+      if not res.ok or type(res.data) ~= 'table' or not res.data.ok then
+        local reason = format_http_error(res)
+        if not opts.silent then
+          echo_status_msg(string.format('[majiang bug] ❌ 拉取第 %d 页失败：%s', page_idx, reason), 'ErrorMsg')
+        end
+        finish_sync({ ok = false, err = reason, pages = fetched_pages })
+        return
+      end
+
+      local data = res.data
+      fetched_pages = fetched_pages + 1
+      local rev = tonumber(data.rev) or st.rev
+      if rev > st.rev then
+        st.rev = rev
+      end
+
+      local eff_limit = math.max(1, tonumber(data.limit) or page_limit)
+      if data.totalCount ~= nil then
+        total_count = math.max(total_count, tonumber(data.totalCount) or 0)
+        total_pages = math.max(1, math.ceil(total_count / eff_limit))
+      end
+
+      local deleted_ids = type(data.deletedIds) == 'table' and data.deletedIds or {}
+      for _, did in ipairs(deleted_ids) do
+        local dnum = tonumber(did)
+        if dnum and not deleted_seen[dnum] then
+          deleted_seen[dnum] = true
+          deleted_count = deleted_count + 1
+          if st.bugs[tostring(dnum)] then
+            delete_local_bug(dnum)
+            changed = true
+          end
+        end
+      end
+
+      local returned_bugs = type(data.bugs) == 'table' and data.bugs or {}
+      for _, b in ipairs(returned_bugs) do
+        local id = tonumber(b.id)
+        if id and id > 0 then
+          if b.playerDeleted then
+            if st.bugs[tostring(id)] then
+              delete_local_bug(id)
+              changed = true
+            end
+          elseif not summary_by_id[id] then
+            summary_by_id[id] = b
+            table.insert(active_changed_ids, id)
+          end
+        end
+      end
+
+      if not opts.silent then
+        echo_status_msg(
+          string.format('[majiang bug] 正在拉取 Bug 列表：第 %d/%d 页（共 %d 条）...', page_idx, total_pages, total_count > 0 and total_count or #active_changed_ids)
+        )
+      end
+
+      local next_offset = offset + eff_limit
+      local has_more_pages = (data.totalCount ~= nil) and (page_idx < total_pages) and (next_offset < total_count)
+      if has_more_pages and page_idx < 50 then
+        fetch_page(page_idx + 1, next_offset)
+      else
+        finalize_pages()
+      end
+    end)
+  end
+
+  fetch_page(1, 0)
 end
 
 function M.refresh_single_bug(id, cb)
@@ -1379,6 +1577,46 @@ local function jump_uncommitted(bufnr, direction)
   vim.api.nvim_win_set_cursor(0, { dest, 0 })
 end
 
+local function jump_adjacent_bug_header(bufnr, direction)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local headers = {}
+  for i, line in ipairs(lines) do
+    if line:match('^#%d+%[%d+%]') then
+      table.insert(headers, i)
+    end
+  end
+  if #headers == 0 then
+    echo_status_msg('[majiang bug] 当前列表暂无 Bug')
+    return
+  end
+  local cur_row = vim.api.nvim_win_get_cursor(0)[1]
+  local dest = nil
+  if direction > 0 then
+    for _, r in ipairs(headers) do
+      if r > cur_row then
+        dest = r
+        break
+      end
+    end
+    if not dest then
+      echo_status_msg('[majiang bug] 已到达最后一个 Bug')
+      return
+    end
+  else
+    for i = #headers, 1, -1 do
+      if headers[i] < cur_row then
+        dest = headers[i]
+        break
+      end
+    end
+    if not dest then
+      echo_status_msg('[majiang bug] 已到达第一个 Bug')
+      return
+    end
+  end
+  vim.api.nvim_win_set_cursor(0, { dest, 0 })
+end
+
 function M.submit_sub_bug_reply_and_status(bufnr, id, cb)
   if vim.fn.mode():sub(1, 1) == 'i' then
     vim.cmd('stopinsert')
@@ -1572,14 +1810,7 @@ local function attach_index_buffer(bufnr)
     end
   end, 'Majiang Bug: 切换排序方式或切换工单状态')
 
-  map('n', '<CR>', function()
-    local id, kind = bug_id_at_index_cursor(bufnr)
-    if kind == 'bug' and id then
-      M.open_bug_buffer(id)
-    end
-  end, 'Majiang Bug: 在当前 Bug 范围内按回车打开详情')
-
-  map('n', '<C-]>', function()
+  local function trigger_index_action()
     local id, kind = bug_id_at_index_cursor(bufnr)
     if kind == 'sort_bar' then
       if runtime.fix_mode and cursor_is_on_tag(AI_ANALYZE_TAG) then
@@ -1595,7 +1826,11 @@ local function attach_index_buffer(bufnr)
       vim.notify('[majiang bug] 已应用：' .. M.format_sort_line(target_sort), vim.log.levels.INFO)
       return
     end
-    if not id then
+    if kind ~= 'bug' or not id then
+      return
+    end
+    if cursor_is_on_tag(JUMP_GAME_SCENE_TAG) then
+      open_game_scene_for_bug(id)
       return
     end
     if cursor_is_on_tag(OPEN_BROWSER_TAG) then
@@ -1603,7 +1838,10 @@ local function attach_index_buffer(bufnr)
       return
     end
     M.open_bug_buffer(id)
-  end, 'Majiang Bug: 启动AI分析 / 应用排序 / 浏览器打开 / 打开子页面')
+  end
+
+  map('n', '<CR>', trigger_index_action, 'Majiang Bug: 触发按钮 / 打开详情（回车）')
+  map('n', '<C-]>', trigger_index_action, 'Majiang Bug: 启动AI分析 / 应用排序 / 浏览器打开 / 跳进游戏画面 / 打开子页面')
 
   local function commit_current()
     local id = bug_id_at_index_cursor(bufnr)
@@ -1621,10 +1859,20 @@ local function attach_index_buffer(bufnr)
     jump_uncommitted(bufnr, -1)
   end, 'Majiang Bug: 跳转到上一个未提交变更')
 
+  map({ 'n', 'v' }, '<M-n>', function()
+    jump_adjacent_bug_header(bufnr, 1)
+  end, 'Majiang Bug: 向下跳转到下一个 Bug 标题')
+  map({ 'n', 'v' }, '<M-p>', function()
+    jump_adjacent_bug_header(bufnr, -1)
+  end, 'Majiang Bug: 向上跳转到上一个 Bug 标题')
+  -- macOS Option+p fallback when terminal sends π instead of <M-p>
+  map('n', 'π', function()
+    jump_adjacent_bug_header(bufnr, -1)
+  end, 'Majiang Bug: 向上跳转到上一个 Bug 标题（macOS 兼容）')
+
   map('n', '<C-r>', function()
-    vim.notify('[majiang bug] 正在刷新 Bug 列表...', vim.log.levels.INFO)
-    M.sync_incremental({ force_render = true })
-  end, 'Majiang Bug: 立即刷新列表')
+    M.sync_incremental({ force = true, force_render = true })
+  end, 'Majiang Bug: 立即分页刷新列表（展示页数进度）')
 
   M.apply_buffer_highlights(bufnr)
 end
@@ -1636,21 +1884,88 @@ local function attach_sub_bug_buffer(bufnr, id)
   vim.b[bufnr].majiang_bug_kind = 'detail'
   vim.b[bufnr].majiang_bug_id = id
 
+  -- Capture immutable upper prefix (`#BUG_ID...` through `[状态] [在页面中查看] [跳进游戏画面]`)
+  local init_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  snapshot_detail_readonly_prefix(bufnr, init_lines)
+
   local map = function(mode, lhs, rhs, desc)
     vim.keymap.set(mode, lhs, rhs, { buffer = bufnr, noremap = true, silent = true, desc = desc })
   end
 
   local function get_reply_body_start_row()
+    local ro = vim.b[bufnr].majiang_bug_ro_prefix
+    if type(ro) == 'table' and #ro > 0 then
+      return #ro + 1
+    end
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     for i, line in ipairs(lines) do
       if line:sub(1, #REPLY_MARKER) == REPLY_MARKER then
-        return i + 2 -- line after `[状态] [在页面中查看]`
+        return i + 2 -- line after `[状态] [在页面中查看] [跳进游戏画面]`
       end
     end
     return #lines
   end
 
-  -- Protect immutable status line & header when entering Insert mode
+  local function warn_readonly_upper()
+    echo_status_msg('[majiang bug] 上方区域只读，仅底部「### 在下面填写你的回复」下方可编辑', 'WarningMsg')
+  end
+
+  -- Layer 2: Block Normal/Visual destructive edits above the reply input area, and prevent Insert Backspace crossing into protected status line
+  local ro_normal_keys = {
+    'x', 'X', 'd', 'D', 'dd', 'c', 'C', 'cc', 's', 'S',
+    'r', 'R', 'p', 'P', 'J', 'gJ', '~', 'g~', 'gu', 'gU', '<Del>', '<BS>',
+  }
+  for _, k in ipairs(ro_normal_keys) do
+    vim.keymap.set('n', k, function()
+      local row = vim.api.nvim_win_get_cursor(0)[1]
+      if row < get_reply_body_start_row() then
+        warn_readonly_upper()
+        return ''
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug: 保护详情页上方只读区域' })
+  end
+  vim.keymap.set('n', 'O', function()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    if row <= get_reply_body_start_row() then
+      warn_readonly_upper()
+      return ''
+    end
+    return 'O'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug: 禁止在回复区首行上方插入行' })
+  vim.keymap.set('n', 'o', function()
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    if row < get_reply_body_start_row() then
+      warn_readonly_upper()
+      return ''
+    end
+    return 'o'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug: 禁止在上方只读区打开新行' })
+
+  local ro_visual_keys = { 'd', 'D', 'x', 'X', 'c', 'C', 's', 'S', 'p', 'P', 'r', 'R', 'J', 'gJ', '~', 'u', 'U', '<Del>', '<BS>' }
+  for _, k in ipairs(ro_visual_keys) do
+    vim.keymap.set('x', k, function()
+      local min_row = math.min(vim.fn.line('v'), vim.fn.line('.'))
+      if min_row < get_reply_body_start_row() then
+        warn_readonly_upper()
+        return '<Esc>'
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug: 保护详情页上方只读区域（可视模式）' })
+  end
+
+  for _, k in ipairs({ '<BS>', '<C-h>', '<C-w>', '<C-u>' }) do
+    vim.keymap.set('i', k, function()
+      local cur = vim.api.nvim_win_get_cursor(0)
+      local min_row = get_reply_body_start_row()
+      if cur[1] < min_row or (cur[1] == min_row and cur[2] == 0) then
+        return ''
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug: 防止退格越界进入只读状态行' })
+  end
+
+  -- Layer 1: Protect immutable upper region (header, status, desc, history messages, marker, reply status line) against ANY mutation (including :d, u, paste)
   local aug = vim.api.nvim_create_augroup('MajiangBugGuard_' .. tostring(bufnr), { clear = true })
   vim.api.nvim_create_autocmd('InsertEnter', {
     group = aug,
@@ -1664,7 +1979,9 @@ local function attach_sub_bug_buffer(bufnr, id)
       if cur[1] < min_row then
         local total = vim.api.nvim_buf_line_count(bufnr)
         if total < min_row then
+          runtime.guard_in_progress = true
           vim.api.nvim_buf_set_lines(bufnr, total, total, false, { '' })
+          runtime.guard_in_progress = false
         end
         pcall(vim.api.nvim_win_set_cursor, 0, { min_row, 0 })
       end
@@ -1678,22 +1995,59 @@ local function attach_sub_bug_buffer(bufnr, id)
         return
       end
       local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local ro = vim.b[bufnr].majiang_bug_ro_prefix
       local meta = runtime.state and runtime.state.bugs[tostring(id)]
-      if meta then
-        local marker_idx = nil
-        for i, line in ipairs(lines) do
-          if line:sub(1, #REPLY_MARKER) == REPLY_MARKER then
-            marker_idx = i
-            break
+      if type(ro) == 'table' and #ro > 0 then
+        -- Keep status line synced with latest meta
+        if meta then
+          ro[#ro] = M.format_reply_status_line(meta)
+        end
+        local corrupted = (#lines < #ro + 1)
+        if not corrupted then
+          for i = 1, #ro do
+            if lines[i] ~= ro[i] then
+              corrupted = true
+              break
+            end
           end
         end
-        if marker_idx then
-          local expected_status_line = M.format_reply_status_line(meta)
-          if lines[marker_idx + 1] ~= expected_status_line then
-            runtime.guard_in_progress = true
-            vim.api.nvim_buf_set_lines(bufnr, marker_idx, marker_idx + 1, false, { expected_status_line })
-            runtime.guard_in_progress = false
+        if corrupted then
+          -- Preserve user's reply draft below marker if marker still exists
+          local cur_marker_idx = nil
+          for i, l in ipairs(lines) do
+            if l:sub(1, #REPLY_MARKER) == REPLY_MARKER then
+              cur_marker_idx = i
+              break
+            end
           end
+          local draft_tail = {}
+          if cur_marker_idx then
+            for i = cur_marker_idx + 2, #lines do
+              table.insert(draft_tail, lines[i])
+            end
+          elseif #lines > #ro then
+            for i = #ro + 1, #lines do
+              table.insert(draft_tail, lines[i])
+            end
+          end
+          if #draft_tail == 0 then
+            draft_tail = { '' }
+          end
+          local restored = {}
+          for _, l in ipairs(ro) do
+            table.insert(restored, l)
+          end
+          for _, l in ipairs(draft_tail) do
+            table.insert(restored, l)
+          end
+          runtime.guard_in_progress = true
+          vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, restored)
+          runtime.guard_in_progress = false
+          local cur = vim.api.nvim_win_get_cursor(0)
+          if cur[1] < #ro + 1 then
+            pcall(vim.api.nvim_win_set_cursor, 0, { #ro + 1, 0 })
+          end
+          warn_readonly_upper()
         end
       end
       M.apply_buffer_highlights(bufnr)
@@ -1721,6 +2075,11 @@ local function attach_sub_bug_buffer(bufnr, id)
         vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, { expected_header })
         runtime.guard_in_progress = false
       end
+      local ro = vim.b[bufnr].majiang_bug_ro_prefix
+      if type(ro) == 'table' and #ro > 0 then
+        ro[1] = expected_header
+        vim.b[bufnr].majiang_bug_ro_prefix = ro
+      end
       save_state(runtime.dir, st)
       M.apply_buffer_highlights(bufnr)
     end,
@@ -1740,11 +2099,27 @@ local function attach_sub_bug_buffer(bufnr, id)
     toggle_bug_status_local(id)
   end, 'Majiang Bug: 切换当前工单状态')
 
-  map('n', '<C-]>', function()
+  local function trigger_detail_button(fallback_move)
+    if cursor_is_on_tag(JUMP_GAME_SCENE_TAG) then
+      open_game_scene_for_bug(id)
+      return
+    end
     if cursor_is_on_tag(VIEW_IN_PAGE_TAG) or cursor_is_on_tag(OPEN_BROWSER_TAG) then
       open_browser_for_bug(id)
+      return
     end
-  end, 'Majiang Bug: 在网页版游戏中打开该 Bug')
+    if fallback_move then
+      pcall(vim.cmd, 'normal! +')
+    end
+  end
+
+  map('n', '<CR>', function()
+    trigger_detail_button(true)
+  end, 'Majiang Bug: 触发详情页按钮（回车）')
+
+  map('n', '<C-]>', function()
+    trigger_detail_button(false)
+  end, 'Majiang Bug: 在网页版游戏中打开该 Bug / 跳进游戏画面')
 
   local function do_submit()
     M.submit_sub_bug_reply_and_status(bufnr, id)
@@ -1757,8 +2132,12 @@ local function attach_sub_bug_buffer(bufnr, id)
   end, 'Majiang Bug: 返回 Bug 列表页')
 
   map('n', '<C-r>', function()
-    vim.notify(string.format('[majiang bug] 正在刷新工单 #%d...', id), vim.log.levels.INFO)
-    M.refresh_single_bug(id)
+    echo_status_msg(string.format('[majiang bug] 正在刷新工单 #%d...', id))
+    M.refresh_single_bug(id, function(res)
+      if res and res.ok then
+        echo_status_msg(string.format('[majiang bug] ✅ 工单 #%d 刷新完成', id), 'MoreMsg')
+      end
+    end)
   end, 'Majiang Bug: 立即刷新当前工单')
 
   M.apply_buffer_highlights(bufnr)
@@ -1806,6 +2185,11 @@ function M.open_bug_buffer(id)
       M.rebuild_index_from_files()
     elseif vim.fn.filereadable(fp) == 0 then
       write_bug_file_and_refresh_buf(id)
+    else
+      local raw_existing = read_file(fp) or ''
+      if not raw_existing:find(JUMP_GAME_SCENE_TAG, 1, true) then
+        write_bug_file_and_refresh_buf(id)
+      end
     end
   end
   vim.cmd('edit ' .. vim.fn.fnameescape(fp))
