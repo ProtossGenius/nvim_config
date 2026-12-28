@@ -331,9 +331,11 @@ local sample_plan_md = [[
 local parsed_plans = fix.parse_improvement_plans(sample_plan_md)
 assert_eq(#parsed_plans, 2, 'Parsed exactly 2 plans')
 assert_eq(parsed_plans[1].title, '修复商店点击无响应')
+assert_eq(parsed_plans[1].acceptance, '点击正常弹出', 'PLAN 1 acceptance plan parsed from ## 验收')
 assert_eq(parsed_plans[1].replies[201], '已修复商店点击无响应问题！')
 assert_eq(vim.inspect(parsed_plans[1].bug_ids), vim.inspect({ 201 }), 'PLAN 1 bug_ids parsed from ## 回复')
 assert_eq(parsed_plans[2].title, '修复背包小屏字体重叠')
+assert_eq(parsed_plans[2].acceptance, '小屏无重叠', 'PLAN 2 acceptance plan parsed from ## 验收')
 assert_eq(parsed_plans[2].replies[202], '已优化小屏背包排版！')
 assert_eq(vim.inspect(parsed_plans[2].bug_ids), vim.inspect({ 202 }), 'PLAN 2 bug_ids parsed from ## 回复')
 
@@ -507,7 +509,9 @@ assert_eq(server_bugs[202].status, 'waiting_fix', 'PLAN 2 bug #202 stays untouch
 
 local out1_buf = vim.api.nvim_get_current_buf()
 local out1_lines = vim.api.nvim_buf_get_lines(out1_buf, 0, -1, false)
-assert_true(table.concat(out1_lines, '\n'):find('### 继续改进', 1, true) ~= nil, 'PLAN 1 output appends ### 继续改进 at bottom')
+local out1_text = table.concat(out1_lines, '\n')
+assert_true(out1_text:find('### 继续改进', 1, true) ~= nil, 'PLAN 1 output appends ### 继续改进 at bottom')
+assert_true(out1_text:find('## 本 PLAN 验收计划', 1, true) ~= nil and out1_text:find('点击正常弹出', 1, true) ~= nil, 'PLAN 1 output appends PLAN 1 acceptance plan before ### 继续改进')
 
 -- Top AI output + `### 继续改进` header in plan_1_output.md are strictly read-only!
 local out1_top_before = vim.api.nvim_buf_get_lines(out1_buf, 0, 1, false)[1]
@@ -539,20 +543,36 @@ assert_eq(#term_runs, runs_before_e + 2, 'Pressing e runs agy comment-fix AND au
 assert_true(term_runs[runs_before_e + 1].title:find('根据网页评论修复', 1, true) ~= nil, 'First ran comment-fix agy task')
 assert_true(term_runs[runs_before_e + 2].title:find('@STEP snapshot', 1, true) ~= nil, 'Then jumped back to @STEP snapshot')
 
--- Press `y` -> advances to @STEP FIX_PER_PLAN PLAN 2 and sets PLAN 2's involved bug (#202) to `in_progress` (处理中)!
+-- Press `y` -> first marks PLAN 1's bug (#201) as `pending_verify` (等待验收), then advances to @STEP FIX_PER_PLAN PLAN 2 and sets PLAN 2's bug (#202) to `in_progress` (处理中)!
+local snap_modal_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+assert_true(snap_modal_text:find('点击正常弹出', 1, true) ~= nil, 'Snapshot decision modal shows current PLAN acceptance plan')
 vim.api.nvim_feedkeys('y', 'x', false)
 assert_true(term_runs[#term_runs].title:find('PLAN 2/2', 1, true) ~= nil, 'Pressing y advances to @STEP FIX_PER_PLAN PLAN 2/2')
-assert_eq(#batch_status_calls, 2, 'PLAN 2 start triggered POST /api/bugs/batch-status')
-assert_eq(batch_status_calls[2].action, 'in_progress', 'PLAN 2 sets status action=in_progress')
-assert_eq(vim.inspect(batch_status_calls[2].ids), vim.inspect({ 202 }), 'PLAN 2 updates its own ## 回复 bug IDs (#202)')
+assert_eq(#batch_status_calls, 3, 'PLAN 1 pending_verify + PLAN 2 in_progress triggered 2 more batch-status calls')
+assert_eq(batch_status_calls[2].action, 'pending_verify', 'Finishing PLAN 1 sets status action=pending_verify')
+assert_eq(vim.inspect(batch_status_calls[2].ids), vim.inspect({ 201 }), 'Finishing PLAN 1 marks ONLY PLAN 1 bug (#201) as pending_verify')
+assert_eq(server_bugs[201].status, 'pending_verify', 'Server bug #201 is now pending_verify (等待验收)')
+assert_eq(mb._get_runtime().state.bugs['201'].server_status, 'pending_verify', 'Local state bug #201 updated to pending_verify')
+assert_eq(batch_status_calls[3].action, 'in_progress', 'PLAN 2 start sets status action=in_progress')
+assert_eq(vim.inspect(batch_status_calls[3].ids), vim.inspect({ 202 }), 'PLAN 2 updates its own ## 回复 bug IDs (#202)')
 assert_eq(server_bugs[202].status, 'in_progress', 'Server bug #202 is now in_progress')
 assert_eq(mb._get_runtime().state.bugs['202'].server_status, 'in_progress', 'Local state bug #202 updated to in_progress')
 
--- Leave PLAN 2 ### 继续改进 empty -> <C-CR> -> @STEP snapshot -> press `y` -> all done summary!
+local out2_text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), '\n')
+assert_true(out2_text:find('## 本 PLAN 验收计划', 1, true) ~= nil and out2_text:find('小屏无重叠', 1, true) ~= nil, 'PLAN 2 output appends PLAN 2 acceptance plan')
+
+-- Leave PLAN 2 ### 继续改进 empty -> <C-CR> -> @STEP snapshot -> press `y` -> marks #202 pending_verify & opens all-done summary with both acceptance plans!
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
 vim.api.nvim_feedkeys('y', 'x', false)
+assert_eq(#batch_status_calls, 4, 'Finishing PLAN 2 triggered batch-status pending_verify')
+assert_eq(batch_status_calls[4].action, 'pending_verify', 'Finishing PLAN 2 sets status action=pending_verify')
+assert_eq(vim.inspect(batch_status_calls[4].ids), vim.inspect({ 202 }), 'Finishing PLAN 2 marks #202 as pending_verify')
+assert_eq(server_bugs[202].status, 'pending_verify', 'Server bug #202 is now pending_verify (等待验收)')
+assert_eq(mb._get_runtime().state.bugs['202'].server_status, 'pending_verify', 'Local state bug #202 updated to pending_verify')
 local final_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
 assert_true(final_text:find('全部 PLAN 已完成', 1, true) ~= nil, 'Reaches final summary after all plans approved')
+assert_true(final_text:find('### 验收计划', 1, true) ~= nil and final_text:find('点击正常弹出', 1, true) ~= nil and final_text:find('小屏无重叠', 1, true) ~= nil, 'Final summary includes every completed PLAN acceptance plan')
+assert_true(final_text:find('%[等待验收%]') ~= nil, 'Final summary notes bugs updated to [等待验收]')
 
 -- Cleanup lock & temp dir
 fix.release_lock()

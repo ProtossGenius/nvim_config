@@ -346,11 +346,14 @@ function M.parse_improvement_plans(text)
       return
     end
     cur.full_markdown = vim.trim(table.concat(cur.lines, '\n'))
-    -- Parse `### BUGID <num>` reply blocks inside `## 回复`
+    -- Parse `## 验收...` acceptance plan AND `### BUGID <num>` reply blocks inside `## 回复`
+    cur.acceptance = ''
     cur.replies = {}
     cur.bug_ids = {}
     local bug_id_seen = {}
+    local in_acceptance = false
     local in_reply = false
+    local acc_lines = {}
     local cur_bug_id = nil
     local cur_reply_lines = {}
     local function add_bug_id(num)
@@ -368,11 +371,23 @@ function M.parse_improvement_plans(text)
       cur_reply_lines = {}
     end
     for _, l in ipairs(cur.lines) do
-      if l:match('^##%s+回复') then
+      if l:match('^##%s+验收') then
+        if in_reply then
+          flush_reply()
+          in_reply = false
+        end
+        in_acceptance = true
+      elseif l:match('^##%s+回复') then
+        in_acceptance = false
         in_reply = true
-      elseif l:match('^##%s+') and in_reply then
-        flush_reply()
-        in_reply = false
+      elseif l:match('^##%s+') then
+        if in_reply then
+          flush_reply()
+          in_reply = false
+        end
+        in_acceptance = false
+      elseif in_acceptance then
+        table.insert(acc_lines, l)
       elseif in_reply then
         local bid = l:match('^###%s*[Bb][Uu][Gg][Ii][Dd]%s*[:：]?%s*#?(%d+)')
           or l:match('^###%s*[Bb][Uu][Gg]%s*[:：]?%s*#?(%d+)')
@@ -387,6 +402,7 @@ function M.parse_improvement_plans(text)
       end
     end
     flush_reply()
+    cur.acceptance = vim.trim(table.concat(acc_lines, '\n'))
     table.sort(cur.bug_ids)
     table.insert(plans, cur)
     cur = nil
@@ -1285,6 +1301,31 @@ local run_current_plan
 local run_snapshot_step
 local open_plan_output_editor
 
+local function collect_plan_bug_ids(plan)
+  local ids = {}
+  local seen = {}
+  if plan and type(plan.bug_ids) == 'table' then
+    for _, id in ipairs(plan.bug_ids) do
+      local n = tonumber(id)
+      if n and n > 0 and not seen[n] then
+        seen[n] = true
+        table.insert(ids, n)
+      end
+    end
+  end
+  if plan and type(plan.replies) == 'table' then
+    for k, _ in pairs(plan.replies) do
+      local n = tonumber(k)
+      if n and n > 0 and not seen[n] then
+        seen[n] = true
+        table.insert(ids, n)
+      end
+    end
+  end
+  table.sort(ids)
+  return ids
+end
+
 local function open_all_done_summary(mb)
   local done_file = vim.fs.joinpath(fix_state.session_dir, '99_summary.md')
   local lines = {
@@ -1297,11 +1338,32 @@ local function open_all_done_summary(mb)
   }
   for i, p in ipairs(fix_state.plans) do
     table.insert(lines, string.format('## PLAN %d: %s ✅', i, p.title))
+    local pids = collect_plan_bug_ids(p)
+    if #pids > 0 then
+      local tags = vim.tbl_map(function(id)
+        return '#' .. tostring(id)
+      end, pids)
+      table.insert(lines, string.format('- 涉及 Bug（已设为 `[等待验收]`）：%s', table.concat(tags, ', ')))
+      table.insert(lines, '')
+    end
+    if p.acceptance and p.acceptance ~= '' then
+      table.insert(lines, '### 验收计划')
+      table.insert(lines, p.acceptance)
+      table.insert(lines, '')
+    end
     if p.replies and next(p.replies) ~= nil then
-      for bid, rtxt in pairs(p.replies) do
-        table.insert(lines, string.format('### BUGID %d 建议回复', bid))
-        table.insert(lines, rtxt)
-        table.insert(lines, '')
+      local r_ids = {}
+      for bid, _ in pairs(p.replies) do
+        table.insert(r_ids, tonumber(bid))
+      end
+      table.sort(r_ids)
+      for _, bid in ipairs(r_ids) do
+        local rtxt = p.replies[bid]
+        if rtxt then
+          table.insert(lines, string.format('### BUGID %d 建议回复', bid))
+          table.insert(lines, rtxt)
+          table.insert(lines, '')
+        end
       end
     end
   end
@@ -1325,17 +1387,35 @@ local function open_snapshot_decision_modal(mb, diff_url)
     '  ' .. diff_url,
     '',
     string.format('  当前进度：PLAN %d / %d — %s', fix_state.plan_idx, #fix_state.plans, plan and plan.title or ''),
-    '',
-    '  改动页面是否正常？请选择下一步：',
-    '    [y] 是 — 正常，继续下一个 PLAN（或结束流程）',
-    '    [n] 否 — 返回编辑「### 继续改进」继续让 AI 修复',
-    '    [e] 根据网页评论 — 拉取 version-diff 评论交 AI 修复后重新截图',
   }
+  if plan and plan.acceptance and plan.acceptance ~= '' then
+    table.insert(lines, '')
+    table.insert(lines, '  本 PLAN 验收计划：')
+    local acc_split = vim.split(plan.acceptance:gsub('\r\n', '\n'), '\n', { plain = true })
+    local shown = 0
+    for _, al in ipairs(acc_split) do
+      local trimmed = vim.trim(al)
+      if trimmed ~= '' then
+        shown = shown + 1
+        if shown <= 6 then
+          table.insert(lines, '    ' .. trimmed)
+        end
+      end
+    end
+    if shown > 6 then
+      table.insert(lines, string.format('    ...（共 %d 条，完整内容见 plan_%d_output.md）', shown, fix_state.plan_idx))
+    end
+  end
+  table.insert(lines, '')
+  table.insert(lines, '  改动页面是否正常？请选择下一步：')
+  table.insert(lines, '    [y] 是 — 正常，将本 PLAN 涉及 Bug 设为 [等待验收] 并继续下一 PLAN（或结束）')
+  table.insert(lines, '    [n] 否 — 返回编辑「### 继续改进」继续让 AI 修复')
+  table.insert(lines, '    [e] 根据网页评论 — 拉取 version-diff 评论交 AI 修复后重新截图')
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   lock_buffer_strict_readonly(buf)
 
-  local w = 72
-  local h = #lines + 1
+  local w = math.min(math.max(76, math.floor(vim.o.columns * 0.72)), math.max(76, vim.o.columns - 4))
+  local h = math.min(math.max(#lines + 1, 10), math.max(10, vim.o.lines - 4))
   local win = vim.api.nvim_open_win(buf, true, {
     relative = 'editor',
     row = math.max(1, math.floor((vim.o.lines - h) / 2)),
@@ -1354,14 +1434,41 @@ local function open_snapshot_decision_modal(mb, diff_url)
     end
   end
 
-  -- [y] Approve -> @STEP FIX_PER_PLAN next plan!
+  -- [y] Approve -> mark current PLAN's bugs as `pending_verify` (等待验收), then advance to next PLAN or summary!
   vim.keymap.set('n', 'y', function()
     close_modal()
-    if fix_state.plan_idx < #fix_state.plans then
-      fix_state.plan_idx = fix_state.plan_idx + 1
-      run_current_plan(mb)
+    local cur_plan_idx = fix_state.plan_idx
+    local cur_plan_bug_ids = collect_plan_bug_ids(plan)
+
+    local function advance_after_plan()
+      if fix_state.plan_idx < #fix_state.plans then
+        fix_state.plan_idx = fix_state.plan_idx + 1
+        run_current_plan(mb)
+      else
+        open_all_done_summary(mb)
+      end
+    end
+
+    if #cur_plan_bug_ids > 0 and type(mb.batch_update_bug_status) == 'function' then
+      local tags = vim.tbl_map(function(id)
+        return '#' .. tostring(id)
+      end, cur_plan_bug_ids)
+      mb.batch_update_bug_status(cur_plan_bug_ids, 'pending_verify', function(bres)
+        if bres and bres.ok then
+          vim.notify(
+            string.format('[majiang bug fix] 已将 PLAN %d 涉及的 %d 个 Bug（%s）设为 [等待验收]', cur_plan_idx, #cur_plan_bug_ids, table.concat(tags, ', ')),
+            vim.log.levels.INFO
+          )
+        else
+          vim.notify(
+            string.format('[majiang bug fix] 批量设置 PLAN %d Bug（%s）为 [等待验收] 失败：%s（将继续后续流程）', cur_plan_idx, table.concat(tags, ', '), tostring(bres and bres.err or 'unknown')),
+            vim.log.levels.WARN
+          )
+        end
+        advance_after_plan()
+      end)
     else
-      open_all_done_summary(mb)
+      advance_after_plan()
     end
   end, { buffer = buf, noremap = true, silent = true })
 
@@ -1456,7 +1563,11 @@ open_plan_output_editor = function(mb, raw_output)
 
   local body = tostring(raw_output or '')
   if not body:match('###%s*继续改进%s*\n*$') then
-    body = vim.trim(body) .. '\n\n' .. CONTINUE_HEADING .. '\n\n'
+    body = vim.trim(body)
+    if plan and plan.acceptance and plan.acceptance ~= '' and not body:find('## 本 PLAN 验收计划', 1, true) then
+      body = body .. string.format('\n\n---\n\n## 本 PLAN 验收计划（PLAN %d: %s）\n\n%s', fix_state.plan_idx, plan.title or '', plan.acceptance)
+    end
+    body = body .. '\n\n' .. CONTINUE_HEADING .. '\n\n'
   end
   write_file(out_md, body)
 
@@ -1535,31 +1646,6 @@ open_plan_output_editor = function(mb, raw_output)
     local total = vim.api.nvim_buf_line_count(bufnr)
     pcall(vim.api.nvim_win_set_cursor, 0, { total, 0 })
   end)
-end
-
-local function collect_plan_bug_ids(plan)
-  local ids = {}
-  local seen = {}
-  if plan and type(plan.bug_ids) == 'table' then
-    for _, id in ipairs(plan.bug_ids) do
-      local n = tonumber(id)
-      if n and n > 0 and not seen[n] then
-        seen[n] = true
-        table.insert(ids, n)
-      end
-    end
-  end
-  if plan and type(plan.replies) == 'table' then
-    for k, _ in pairs(plan.replies) do
-      local n = tonumber(k)
-      if n and n > 0 and not seen[n] then
-        seen[n] = true
-        table.insert(ids, n)
-      end
-    end
-  end
-  table.sort(ids)
-  return ids
 end
 
 -- @STEP FIX_PER_PLAN
