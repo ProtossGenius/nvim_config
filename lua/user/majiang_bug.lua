@@ -88,6 +88,8 @@ local runtime = {
   fix_mode = false,
   fix_selected_ids = {},
   repo_root = nil,
+  saved_index_view = nil,
+  last_opened_bug_id = nil,
 }
 
 local function real_norm(p)
@@ -850,10 +852,13 @@ local function set_buf_lines_preserving_cursor(bufnr, new_lines, make_modifiable
   if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
     return
   end
-  local win_cursors = {}
+  local win_views = {}
   for _, w in ipairs(vim.api.nvim_list_wins()) do
     if vim.api.nvim_win_get_buf(w) == bufnr then
-      win_cursors[w] = vim.api.nvim_win_get_cursor(w)
+      local ok, view = pcall(vim.api.nvim_win_call, w, vim.fn.winsaveview)
+      if ok and type(view) == 'table' then
+        win_views[w] = view
+      end
     end
   end
   local prev_mod = vim.bo[bufnr].modifiable
@@ -871,13 +876,17 @@ local function set_buf_lines_preserving_cursor(bufnr, new_lines, make_modifiable
     vim.bo[bufnr].readonly = prev_ro
   end
   runtime.guard_in_progress = false
-  for w, cur in pairs(win_cursors) do
+  for w, view in pairs(win_views) do
     if vim.api.nvim_win_is_valid(w) then
+      local v = vim.deepcopy(view)
       local max_row = math.max(1, #new_lines)
-      local r = math.min(cur[1], max_row)
-      local max_col = math.max(0, #(new_lines[r] or '') - 1)
-      local c = math.min(cur[2], max_col)
-      pcall(vim.api.nvim_win_set_cursor, w, { r, c })
+      v.lnum = math.max(1, math.min(tonumber(v.lnum) or 1, max_row))
+      local max_col = math.max(0, #(new_lines[v.lnum] or '') - 1)
+      v.col = math.max(0, math.min(tonumber(v.col) or 0, max_col))
+      v.topline = math.max(1, math.min(tonumber(v.topline) or 1, max_row))
+      pcall(vim.api.nvim_win_call, w, function()
+        vim.fn.winrestview(v)
+      end)
     end
   end
   M.apply_buffer_highlights(bufnr)
@@ -2366,6 +2375,34 @@ function M.init_workspace(opts)
   return runtime
 end
 
+local function save_current_index_view()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  if cur_buf and vim.api.nvim_buf_is_valid(cur_buf) and vim.b[cur_buf].majiang_bug_kind == 'index' then
+    local ok, view = pcall(vim.fn.winsaveview)
+    if ok and type(view) == 'table' then
+      runtime.saved_index_view = view
+      -- Also record relative offset from current bug header so if sync shifts rows we land on the exact relative line
+      local lnum = tonumber(view.lnum) or 1
+      local lines = vim.api.nvim_buf_get_lines(cur_buf, 0, -1, false)
+      local offset = 0
+      for r = lnum, 1, -1 do
+        if (lines[r] or ''):match('^#%d+%[%d+%]') then
+          offset = lnum - r
+          break
+        end
+        if M.parse_sort_line(lines[r] or '') or is_help_legend_line(lines[r] or '') then
+          break
+        end
+      end
+      runtime.saved_index_bug_offset = offset
+    end
+  end
+end
+
+function M.save_index_view()
+  save_current_index_view()
+end
+
 function M.open_index_buffer()
   local idx_fp = index_path(runtime.dir)
   if vim.fn.filereadable(idx_fp) == 0 then
@@ -2374,10 +2411,57 @@ function M.open_index_buffer()
   vim.cmd('edit ' .. vim.fn.fnameescape(idx_fp))
   local bufnr = vim.api.nvim_get_current_buf()
   attach_index_buffer(bufnr)
+
+  -- Restore exact cursor row/col & viewport scroll from before entering the bug detail page!
+  local line_count = vim.api.nvim_buf_line_count(bufnr)
+  if type(runtime.saved_index_view) == 'table' and line_count > 0 then
+    local v = vim.deepcopy(runtime.saved_index_view)
+    local target_lnum = math.max(1, math.min(line_count, tonumber(v.lnum) or 1))
+    if runtime.last_opened_bug_id then
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local id_at_saved = nil
+      for r = target_lnum, 1, -1 do
+        local m = (lines[r] or ''):match('^#(%d+)%[%d+%]')
+        if m then
+          id_at_saved = tonumber(m)
+          break
+        end
+        if M.parse_sort_line(lines[r] or '') or is_help_legend_line(lines[r] or '') then
+          break
+        end
+      end
+      if id_at_saved ~= runtime.last_opened_bug_id then
+        -- If the bug moved rows due to a sort/sync while viewing it, follow it preserving relative offset; if deleted, stay at clamped saved row!
+        for r, l in ipairs(lines) do
+          if tonumber(l:match('^#(%d+)%[%d+%]') or '') == runtime.last_opened_bug_id then
+            local offset_from_top = math.max(0, (tonumber(v.lnum) or r) - (tonumber(v.topline) or 1))
+            local bug_end = r
+            for k = r + 1, #lines do
+              if (lines[k] or ''):match('^#%d+%[%d+%]') or M.parse_sort_line(lines[k] or '') or is_help_legend_line(lines[k] or '') then
+                break
+              end
+              bug_end = k
+            end
+            local rel = math.max(0, tonumber(runtime.saved_index_bug_offset) or 0)
+            target_lnum = math.min(bug_end, r + rel)
+            v.topline = math.max(1, target_lnum - offset_from_top)
+            break
+          end
+        end
+      end
+    end
+    v.lnum = target_lnum
+    local cur_line_str = vim.api.nvim_buf_get_lines(bufnr, target_lnum - 1, target_lnum, false)[1] or ''
+    v.col = math.max(0, math.min(math.max(0, #cur_line_str - 1), tonumber(v.col) or 0))
+    v.topline = math.max(1, math.min(line_count, tonumber(v.topline) or 1))
+    pcall(vim.fn.winrestview, v)
+  end
   return bufnr
 end
 
 function M.open_bug_buffer(id)
+  save_current_index_view()
+  runtime.last_opened_bug_id = tonumber(id)
   local meta = runtime.state and runtime.state.bugs[tostring(id)]
   local fp = bug_file_path(runtime.dir, id)
   if meta then
@@ -2415,6 +2499,9 @@ function M.open(opts)
   opts = opts or {}
   runtime.fix_mode = false
   runtime.fix_selected_ids = {}
+  runtime.saved_index_view = nil
+  runtime.saved_index_bug_offset = 0
+  runtime.last_opened_bug_id = nil
   runtime.repo_root = opts.repo_root or runtime.repo_root
   M.init_workspace(opts)
   M.rebuild_index_from_files()
@@ -2437,6 +2524,9 @@ function M.open_fix(opts)
   end
   runtime.fix_mode = true
   runtime.fix_selected_ids = {}
+  runtime.saved_index_view = nil
+  runtime.saved_index_bug_offset = 0
+  runtime.last_opened_bug_id = nil
   runtime.repo_root = opts.repo_root or vim.env.MAJIANG_REPO_ROOT or runtime.repo_root
   M.init_workspace(opts)
   M.rebuild_index_from_files()

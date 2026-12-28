@@ -24,7 +24,7 @@ local server_bugs = {
     id = 201,
     revision = 4,
     title = '商店按钮点击无响应',
-    description = '点击购买后没有提示',
+    description = '点击购买后没有提示\n第二行复现步骤',
     severity = 'block_progress',
     status = 'open',
     playerDeleted = false,
@@ -219,13 +219,14 @@ assert_eq(vim.api.nvim_win_get_cursor(0)[1], row201, 'Alt+n in fix mode jumps do
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<M-p>', true, false, true), 'x', false)
 assert_eq(vim.api.nvim_win_get_cursor(0)[1], row202, 'Alt+p in fix mode jumps up from #201 header to #202 header')
 
-vim.api.nvim_win_set_cursor(0, { row201 + 2, 0 })
+vim.api.nvim_win_set_cursor(0, { row201 + 2, 2 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 local fix_sub_201 = vim.api.nvim_get_current_buf()
 assert_eq(vim.b[fix_sub_201].majiang_bug_kind, 'detail', 'Enter inside #201 range in fix mode opens detail buffer')
 assert_eq(vim.b[fix_sub_201].majiang_bug_id, 201, 'Enter opened #201 detail in fix mode')
 vim.api.nvim_feedkeys('-', 'x', false)
 assert_eq(vim.api.nvim_get_current_buf(), fix_buf, 'Pressing - returns to fix list with selections preserved')
+assert_eq(vim.api.nvim_win_get_cursor(0)[1], row201 + 2, 'Pressing - in fix mode restores exact previous cursor row')
 assert_eq(select(1, get_sign_on_bug(201)), '☑', 'Selection on #201 preserved after viewing detail via Enter')
 assert_eq(select(1, get_sign_on_bug(202)), '☑', 'Selection on #202 preserved after viewing detail via Enter')
 
@@ -438,7 +439,27 @@ local prompt_text = table.concat(vim.api.nvim_buf_get_lines(prompt_buf, 0, -1, f
 assert_true(prompt_text:find('BUG #201', 1, true) ~= nil and prompt_text:find('BUG #202', 1, true) ~= nil, 'Aggregated prompt contains both selected bugs')
 assert_true(prompt_text:find('在微信端必现', 1, true) ~= nil, 'Aggregated prompt includes chat messages')
 assert_true(prompt_text:find('【MOCK_PROMPT:analysis-bug】', 1, true) ~= nil, 'Aggregated prompt appends default analysis-bug prompt')
-assert_eq(vim.bo[prompt_buf].modifiable, true, 'Aggregated analysis prompt buffer is editable')
+assert_eq(vim.bo[prompt_buf].modifiable, true, 'Aggregated analysis prompt buffer is editable below submitted bugs')
+-- Top submitted bug summary in 01_analysis_prompt.md is strictly read-only (including across multi-line descriptions all the way through the separator)!
+local prompt_lines_before = vim.api.nvim_buf_get_lines(prompt_buf, 0, -1, false)
+local sep_row = nil
+for i, l in ipairs(prompt_lines_before) do
+  if l:find('以下为可编辑分析提示词', 1, true) then
+    sep_row = i
+    break
+  end
+end
+assert_true(sep_row ~= nil and sep_row > 10, 'Found analysis editable separator row after multi-line bug summaries')
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys('dd', 'x', false)
+vim.api.nvim_win_set_cursor(0, { sep_row, 0 })
+vim.api.nvim_feedkeys('dd', 'x', false)
+assert_eq(vim.api.nvim_buf_get_lines(prompt_buf, 0, 1, false)[1], prompt_lines_before[1], 'Top submitted bug summary in 01_analysis_prompt.md cannot be deleted with dd')
+assert_eq(vim.api.nvim_buf_get_lines(prompt_buf, sep_row - 1, sep_row, false)[1], prompt_lines_before[sep_row], 'Separator line in 01_analysis_prompt.md cannot be deleted even with multi-line descriptions')
+-- Verify bottom prompt area below separator IS editable
+vim.api.nvim_buf_set_lines(prompt_buf, -1, -1, false, { '附加分析指令：重点排查点击事件' })
+local prompt_tail = vim.api.nvim_buf_get_lines(prompt_buf, -2, -1, false)[1]
+assert_eq(prompt_tail, '附加分析指令：重点排查点击事件', 'Bottom prompt area below separator remains editable')
 
 -- Hit <C-CR> -> runs agy analysis -> opens editable `02_improvement_plan.md`!
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
@@ -463,11 +484,23 @@ local out1_buf = vim.api.nvim_get_current_buf()
 local out1_lines = vim.api.nvim_buf_get_lines(out1_buf, 0, -1, false)
 assert_true(table.concat(out1_lines, '\n'):find('### 继续改进', 1, true) ~= nil, 'PLAN 1 output appends ### 继续改进 at bottom')
 
--- Add follow-up improvement text under ### 继续改进 -> <C-CR> sends follow-up to SAME fix_conv_id!
+-- Top AI output + `### 继续改进` header in plan_1_output.md are strictly read-only!
+local out1_top_before = vim.api.nvim_buf_get_lines(out1_buf, 0, 1, false)[1]
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys('dd', 'x', false)
+assert_eq(vim.api.nvim_buf_get_lines(out1_buf, 0, 1, false)[1], out1_top_before, 'Top AI output in plan_1_output.md cannot be deleted with dd')
+vim.cmd('1,1delete _')
+vim.api.nvim_exec_autocmds('TextChanged', { buffer = out1_buf })
+assert_eq(vim.api.nvim_buf_get_lines(out1_buf, 0, 1, false)[1], out1_top_before, 'TextChanged guard restores top AI output in plan_1_output.md')
+
+-- Add follow-up improvement text under ### 继续改进 -> <C-CR> sends follow-up to SAME fix_conv_id, and locks submitted follow-up at top on next round!
+out1_lines = vim.api.nvim_buf_get_lines(out1_buf, 0, -1, false)
 vim.api.nvim_buf_set_lines(out1_buf, #out1_lines, #out1_lines, false, { '请再优化一下按钮阴影' })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
 assert_eq(term_runs[#term_runs].title:find('继续改进', 1, true) ~= nil, true, 'Follow-up prompt triggered re-run on same fix conversation')
 assert_eq(extract_flag(term_runs[#term_runs].cmd, '--conversation'), 'conv-ana-live', 'Follow-up reuses exact same fix conversation ID')
+local out1_r2_text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), '\n')
+assert_true(out1_r2_text:find('请再优化一下按钮阴影', 1, true) ~= nil and out1_r2_text:find('第 1 轮继续改进回复', 1, true) ~= nil, 'Previous submitted follow-up & AI reply preserved read-only at top on round 2')
 
 -- Leave ### 继续改进 empty -> <C-CR> enters @STEP snapshot -> opens browser version-diff + y/n/e popup!
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)

@@ -844,8 +844,172 @@ end
 -- ==========================
 -- State Machine Implementation
 -- ==========================
+local function protect_readonly_top_prefix(bufnr, prefix_end_row, warn_msg)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) or not prefix_end_row or prefix_end_row < 1 then
+    return
+  end
+  local all_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local end_idx = math.min(#all_lines, prefix_end_row)
+  if end_idx < 1 then
+    return
+  end
+  local prefix = {}
+  for i = 1, end_idx do
+    table.insert(prefix, all_lines[i])
+  end
+  if #all_lines <= end_idx then
+    vim.api.nvim_buf_set_lines(bufnr, end_idx, end_idx, false, { '' })
+  end
+  vim.b[bufnr].majiang_fix_ro_prefix = prefix
+  local guard_active = false
+  local notice = warn_msg or '[majiang bug fix] 顶部已提交内容只读，请在下方可编辑区域修改'
+
+  local function min_edit_row()
+    local ro = vim.b[bufnr].majiang_fix_ro_prefix
+    return (type(ro) == 'table' and #ro > 0) and (#ro + 1) or 1
+  end
+
+  local function warn_ro()
+    pcall(vim.api.nvim_echo, { { notice, 'WarningMsg' } }, false, {})
+  end
+
+  local ro_normal_keys = {
+    'x', 'X', 'd', 'D', 'dd', 'c', 'C', 'cc', 's', 'S',
+    'r', 'R', 'p', 'P', 'J', 'gJ', '~', 'g~', 'gu', 'gU', '<Del>', '<BS>',
+  }
+  for _, k in ipairs(ro_normal_keys) do
+    vim.keymap.set('n', k, function()
+      if vim.api.nvim_win_get_cursor(0)[1] < min_edit_row() then
+        warn_ro()
+        return ''
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Fix: 保护顶部已提交只读内容' })
+  end
+  vim.keymap.set('n', 'O', function()
+    if vim.api.nvim_win_get_cursor(0)[1] <= min_edit_row() then
+      warn_ro()
+      return ''
+    end
+    return 'O'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Fix: 禁止在只读边界上方插入行' })
+  vim.keymap.set('n', 'o', function()
+    if vim.api.nvim_win_get_cursor(0)[1] < min_edit_row() then
+      warn_ro()
+      return ''
+    end
+    return 'o'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Fix: 禁止在顶部只读区打开新行' })
+
+  local ro_visual_keys = { 'd', 'D', 'x', 'X', 'c', 'C', 's', 'S', 'p', 'P', 'r', 'R', 'J', 'gJ', '~', 'u', 'U', '<Del>', '<BS>' }
+  for _, k in ipairs(ro_visual_keys) do
+    vim.keymap.set('x', k, function()
+      local min_sel = math.min(vim.fn.line('v'), vim.fn.line('.'))
+      if min_sel < min_edit_row() then
+        warn_ro()
+        return '<Esc>'
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Fix: 保护顶部已提交只读内容（可视模式）' })
+  end
+
+  for _, k in ipairs({ '<BS>', '<C-h>', '<C-w>', '<C-u>' }) do
+    vim.keymap.set('i', k, function()
+      local cur = vim.api.nvim_win_get_cursor(0)
+      local mrow = min_edit_row()
+      if cur[1] < mrow or (cur[1] == mrow and cur[2] == 0) then
+        return ''
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Fix: 防止退格越界进入顶部只读区' })
+  end
+
+  local aug = vim.api.nvim_create_augroup('MajiangBugFixRoTop_' .. tostring(bufnr), { clear = true })
+  vim.api.nvim_create_autocmd('InsertEnter', {
+    group = aug,
+    buffer = bufnr,
+    callback = function()
+      if guard_active then
+        return
+      end
+      local mrow = min_edit_row()
+      local cur = vim.api.nvim_win_get_cursor(0)
+      if cur[1] < mrow then
+        local total = vim.api.nvim_buf_line_count(bufnr)
+        if total < mrow then
+          guard_active = true
+          vim.api.nvim_buf_set_lines(bufnr, total, total, false, { '' })
+          guard_active = false
+        end
+        pcall(vim.api.nvim_win_set_cursor, 0, { mrow, 0 })
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+    group = aug,
+    buffer = bufnr,
+    callback = function()
+      if guard_active then
+        return
+      end
+      local ro = vim.b[bufnr].majiang_fix_ro_prefix
+      if type(ro) ~= 'table' or #ro == 0 then
+        return
+      end
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local corrupted = (#lines < #ro + 1)
+      if not corrupted then
+        for i = 1, #ro do
+          if lines[i] ~= ro[i] then
+            corrupted = true
+            break
+          end
+        end
+      end
+      if corrupted then
+        -- Preserve editable tail below the last anchor line (if still present), else after #ro
+        local anchor = ro[#ro]
+        local found_anchor = nil
+        for i = #lines, 1, -1 do
+          if lines[i] == anchor then
+            found_anchor = i
+            break
+          end
+        end
+        local tail = {}
+        local tail_start = found_anchor and (found_anchor + 1) or (#ro + 1)
+        for i = tail_start, #lines do
+          table.insert(tail, lines[i])
+        end
+        if #tail == 0 then
+          tail = { '' }
+        end
+        local restored = {}
+        for _, l in ipairs(ro) do
+          table.insert(restored, l)
+        end
+        for _, l in ipairs(tail) do
+          table.insert(restored, l)
+        end
+        guard_active = true
+        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, restored)
+        guard_active = false
+        local cur = vim.api.nvim_win_get_cursor(0)
+        if cur[1] < #ro + 1 then
+          pcall(vim.api.nvim_win_set_cursor, 0, { #ro + 1, 0 })
+        end
+        warn_ro()
+      end
+    end,
+  })
+end
+
 local function open_editable_step_buffer(filepath, status_hint, on_ctrl_enter, after_open_cb)
-  vim.cmd('edit ' .. vim.fn.fnameescape(filepath))
+  local existing_buf = vim.fn.bufnr(filepath)
+  if existing_buf and existing_buf > 0 and vim.api.nvim_buf_is_valid(existing_buf) then
+    vim.b[existing_buf].majiang_fix_ro_prefix = nil
+  end
+  vim.cmd('edit! ' .. vim.fn.fnameescape(filepath))
   local bufnr = vim.api.nvim_get_current_buf()
   vim.bo[bufnr].filetype = 'markdown'
   vim.bo[bufnr].modifiable = true
@@ -869,6 +1033,8 @@ local function open_editable_step_buffer(filepath, status_hint, on_ctrl_enter, a
   end
   return bufnr
 end
+
+local ANALYSIS_EDIT_SEPARATOR = '=== 以下为可编辑分析提示词（上方已提交 Bug 内容只读） ==='
 
 local function build_selected_bugs_summary(mb, selected_ids)
   local rt = mb._get_runtime()
@@ -912,13 +1078,17 @@ local function build_selected_bugs_summary(mb, selected_ids)
     end
   end
 
+  table.insert(lines, ANALYSIS_EDIT_SEPARATOR)
+  local ro_end_row = #lines
+  table.insert(lines, '')
+
   local default_prompt = fetch_prompt_text({ 'bug', 'fix' }, 'analysis-bug')
   if default_prompt ~= '' then
     table.insert(lines, default_prompt)
   else
     table.insert(lines, '请分析以上全部 Bug 的根因并按 `# PLAN 1 ...` 格式生成改进方案。')
   end
-  return table.concat(lines, '\n') .. '\n'
+  return table.concat(lines, '\n') .. '\n', ro_end_row
 end
 
 local run_current_plan
@@ -946,9 +1116,10 @@ local function open_all_done_summary(mb)
     end
   end
   write_file(done_file, table.concat(lines, '\n') .. '\n')
-  vim.cmd('edit ' .. vim.fn.fnameescape(done_file))
+  vim.cmd('edit! ' .. vim.fn.fnameescape(done_file))
   local bufnr = vim.api.nvim_get_current_buf()
   vim.bo[bufnr].filetype = 'markdown'
+  lock_buffer_strict_readonly(bufnr)
   vim.keymap.set('n', '-', function()
     mb.open_index_buffer()
   end, { buffer = bufnr, noremap = true, silent = true })
@@ -1099,7 +1270,7 @@ open_plan_output_editor = function(mb, raw_output)
   write_file(out_md, body)
 
   local hint = string.format(
-    '[Bug Fix · PLAN %d/%d 输出] 可编辑；在底部「### 继续改进」下写补充要求后按 Ctrl+Enter 继续修复，留空按 Ctrl+Enter 进入截图',
+    '[Bug Fix · PLAN %d/%d 输出] 顶部已完成/已提交内容只读；在底部「### 继续改进」下写补充要求后按 Ctrl+Enter 继续修复，留空按 Ctrl+Enter 进入截图',
     fix_state.plan_idx,
     #fix_state.plans
   )
@@ -1128,13 +1299,31 @@ open_plan_output_editor = function(mb, raw_output)
         if res.conversationId and res.conversationId ~= '' then
           fix_state.fix_conv_id = res.conversationId
         end
-        open_plan_output_editor(mb, res.response or '')
+        local combined = string.format(
+          '%s\n\n---\n\n## 第 %d 轮继续改进回复\n\n%s',
+          vim.trim(edited_text),
+          r_idx,
+          vim.trim(res.response or '')
+        )
+        open_plan_output_editor(mb, combined)
       end)
     else
       -- No further improvement requested -> enter @STEP snapshot!
       run_snapshot_step(mb)
     end
   end, function(bufnr)
+    -- Lock everything above & including the bottom-most `### 继续改进` as read-only!
+    local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local ro_end = nil
+    for i = #buf_lines, 1, -1 do
+      if buf_lines[i]:match('^###%s*继续改进%s*$') then
+        ro_end = i
+        break
+      end
+    end
+    if ro_end then
+      protect_readonly_top_prefix(bufnr, ro_end, '[majiang bug fix] 上方已提交/已完成内容只读，仅「### 继续改进」下方可编辑')
+    end
     -- Place cursor cleanly at the very bottom (right under `### 继续改进`)
     local total = vim.api.nvim_buf_line_count(bufnr)
     pcall(vim.api.nvim_win_set_cursor, 0, { total, 0 })
@@ -1268,6 +1457,9 @@ function M.start_ai_analysis_flow(mb, selected_ids, opts)
     vim.notify('[majiang bug fix] 请先在 Bug 范围内按 - 或 = 至少勾选 1 个 Bug，再启动 [AI分析]！', vim.log.levels.WARN)
     return false
   end
+  if type(mb.save_index_view) == 'function' then
+    mb.save_index_view()
+  end
   fix_state.repo_root = detect_repo_root(opts)
   fix_state.selected_ids = vim.deepcopy(selected_ids)
   table.sort(fix_state.selected_ids)
@@ -1285,11 +1477,11 @@ function M.start_ai_analysis_flow(mb, selected_ids, opts)
       -- Pull latest bug list from server before building aggregated file!
       mb.sync_incremental({ full = true, silent = true }, function()
         local prompt_file = vim.fs.joinpath(fix_state.session_dir, '01_analysis_prompt.md')
-        local content = build_selected_bugs_summary(mb, fix_state.selected_ids)
+        local content, ro_end_row = build_selected_bugs_summary(mb, fix_state.selected_ids)
         write_file(prompt_file, content)
 
         local hint = string.format(
-          '[Bug Fix · 分析输入] 已汇总 %d 个 Bug（会话: %s），可编辑后按 Ctrl+Enter 启动 AI 分析',
+          '[Bug Fix · 分析输入] 已汇总 %d 个 Bug（会话: %s）；顶部已提交 Bug 只读，下方提示词可编辑，按 Ctrl+Enter 启动 AI 分析',
           #fix_state.selected_ids,
           chosen_conv == '<new>' and '<new>' or chosen_conv:sub(1, 8)
         )
@@ -1314,6 +1506,19 @@ function M.start_ai_analysis_flow(mb, selected_ids, opts)
             end
             open_improvement_plan_editor(mb, res.response or '')
           end)
+        end, function(bufnr)
+          -- Scan actual loaded buffer lines for ANALYSIS_EDIT_SEPARATOR so multi-line bug descriptions/messages never skew ro_end!
+          local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+          local actual_ro_end = ro_end_row
+          for i = #buf_lines, 1, -1 do
+            if buf_lines[i] == ANALYSIS_EDIT_SEPARATOR then
+              actual_ro_end = i
+              break
+            end
+          end
+          protect_readonly_top_prefix(bufnr, actual_ro_end, '[majiang bug fix] 顶部已提交 Bug 汇总只读，请在分隔线下方编辑分析提示词')
+          local edit_start = math.min(vim.api.nvim_buf_line_count(bufnr), (actual_ro_end or 1) + 1)
+          pcall(vim.api.nvim_win_set_cursor, 0, { edit_start, 0 })
         end)
       end)
     end,
