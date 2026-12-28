@@ -343,12 +343,21 @@ function M.parse_improvement_plans(text)
     cur.full_markdown = vim.trim(table.concat(cur.lines, '\n'))
     -- Parse `### BUGID <num>` reply blocks inside `## 回复`
     cur.replies = {}
+    cur.bug_ids = {}
+    local bug_id_seen = {}
     local in_reply = false
     local cur_bug_id = nil
     local cur_reply_lines = {}
+    local function add_bug_id(num)
+      if num and num > 0 and not bug_id_seen[num] then
+        bug_id_seen[num] = true
+        table.insert(cur.bug_ids, num)
+      end
+    end
     local function flush_reply()
       if cur_bug_id then
         cur.replies[cur_bug_id] = vim.trim(table.concat(cur_reply_lines, '\n'))
+        add_bug_id(cur_bug_id)
       end
       cur_bug_id = nil
       cur_reply_lines = {}
@@ -360,16 +369,20 @@ function M.parse_improvement_plans(text)
         flush_reply()
         in_reply = false
       elseif in_reply then
-        local bid = l:match('^###%s*BUGID%s*#?(%d+)')
+        local bid = l:match('^###%s*[Bb][Uu][Gg][Ii][Dd]%s*[:：]?%s*#?(%d+)')
+          or l:match('^###%s*[Bb][Uu][Gg]%s*[:：]?%s*#?(%d+)')
+          or l:match('^###%s*#(%d+)')
         if bid then
           flush_reply()
           cur_bug_id = tonumber(bid)
+          add_bug_id(cur_bug_id)
         elseif cur_bug_id then
           table.insert(cur_reply_lines, l)
         end
       end
     end
     flush_reply()
+    table.sort(cur.bug_ids)
     table.insert(plans, cur)
     cur = nil
   end
@@ -390,12 +403,12 @@ function M.parse_improvement_plans(text)
   finish_cur()
 
   if #plans == 0 and vim.trim(text or '') ~= '' then
-    table.insert(plans, {
+    cur = {
       index = 1,
       title = '综合改进方案',
-      full_markdown = vim.trim(text),
-      replies = {},
-    })
+      lines = lines,
+    }
+    finish_cur()
   end
   return plans
 end
@@ -1128,6 +1141,31 @@ open_plan_output_editor = function(mb, raw_output)
   end)
 end
 
+local function collect_plan_bug_ids(plan)
+  local ids = {}
+  local seen = {}
+  if plan and type(plan.bug_ids) == 'table' then
+    for _, id in ipairs(plan.bug_ids) do
+      local n = tonumber(id)
+      if n and n > 0 and not seen[n] then
+        seen[n] = true
+        table.insert(ids, n)
+      end
+    end
+  end
+  if plan and type(plan.replies) == 'table' then
+    for k, _ in pairs(plan.replies) do
+      local n = tonumber(k)
+      if n and n > 0 and not seen[n] then
+        seen[n] = true
+        table.insert(ids, n)
+      end
+    end
+  end
+  table.sort(ids)
+  return ids
+end
+
 -- @STEP FIX_PER_PLAN
 run_current_plan = function(mb)
   local plan = fix_state.plans[fix_state.plan_idx]
@@ -1138,32 +1176,60 @@ run_current_plan = function(mb)
   fix_state.followup_round = 0
   fix_state.comment_round = 0
 
-  local tpl = fetch_prompt_text({ 'bug', 'fix' }, 'fix-plan')
-  if tpl == '' then
-    tpl = '请按照下方 PLAN 实施代码修复、运行测试，并同时编译 web 与 wx：\n'
-  end
-  local pfile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_prompt.md', fix_state.plan_idx))
-  local ofile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_result.json', fix_state.plan_idx))
-  write_file(pfile, tpl .. '\n\n' .. plan.full_markdown .. '\n')
+  local plan_bug_ids = collect_plan_bug_ids(plan)
+  local detail_bug_ids = #plan_bug_ids > 0 and plan_bug_ids or fix_state.selected_ids
 
-  run_agy_task(mb, {
-    prompt_file = pfile,
-    out_json = ofile,
-    conversation_id = fix_state.fix_conv_id,
-    kind = 'fix',
-    title = string.format('@STEP FIX_PER_PLAN · PLAN %d/%d: %s', fix_state.plan_idx, #fix_state.plans, plan.title),
-    brief = string.format('修复 PLAN %d: %s', fix_state.plan_idx, plan.title),
-    detail = string.format('执行 PLAN %d/%d（%s），关联 Bug：%s', fix_state.plan_idx, #fix_state.plans, plan.title, table.concat(fix_state.selected_ids, ',')),
-    set_last_fix = true,
-  }, function(res)
-    if not res.ok then
-      return
+  local function launch_plan_agy()
+    local tpl = fetch_prompt_text({ 'bug', 'fix' }, 'fix-plan')
+    if tpl == '' then
+      tpl = '请按照下方 PLAN 实施代码修复、运行测试，并同时编译 web 与 wx：\n'
     end
-    if res.conversationId and res.conversationId ~= '' then
-      fix_state.fix_conv_id = res.conversationId
-    end
-    open_plan_output_editor(mb, res.response or '')
-  end)
+    local pfile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_prompt.md', fix_state.plan_idx))
+    local ofile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_result.json', fix_state.plan_idx))
+    write_file(pfile, tpl .. '\n\n' .. plan.full_markdown .. '\n')
+
+    run_agy_task(mb, {
+      prompt_file = pfile,
+      out_json = ofile,
+      conversation_id = fix_state.fix_conv_id,
+      kind = 'fix',
+      title = string.format('@STEP FIX_PER_PLAN · PLAN %d/%d: %s', fix_state.plan_idx, #fix_state.plans, plan.title),
+      brief = string.format('修复 PLAN %d: %s', fix_state.plan_idx, plan.title),
+      detail = string.format('执行 PLAN %d/%d（%s），关联 Bug：%s', fix_state.plan_idx, #fix_state.plans, plan.title, table.concat(detail_bug_ids, ',')),
+      set_last_fix = true,
+    }, function(res)
+      if not res.ok then
+        return
+      end
+      if res.conversationId and res.conversationId ~= '' then
+        fix_state.fix_conv_id = res.conversationId
+      end
+      open_plan_output_editor(mb, res.response or '')
+    end)
+  end
+
+  -- Mark all bugs referenced in this PLAN's `## 回复` (`### BUGID ...`) as `in_progress` (处理中) before starting fix!
+  if #plan_bug_ids > 0 and type(mb.batch_update_bug_status) == 'function' then
+    local tags = vim.tbl_map(function(id)
+      return '#' .. tostring(id)
+    end, plan_bug_ids)
+    mb.batch_update_bug_status(plan_bug_ids, 'in_progress', function(bres)
+      if bres and bres.ok then
+        vim.notify(
+          string.format('[majiang bug fix] 已将 PLAN %d 涉及的 %d 个 Bug（%s）设为 [处理中]', fix_state.plan_idx, #plan_bug_ids, table.concat(tags, ', ')),
+          vim.log.levels.INFO
+        )
+      else
+        vim.notify(
+          string.format('[majiang bug fix] 批量设置 PLAN %d Bug（%s）为 [处理中] 失败：%s（将继续执行修复）', fix_state.plan_idx, table.concat(tags, ', '), tostring(bres and bres.err or 'unknown')),
+          vim.log.levels.WARN
+        )
+      end
+      launch_plan_agy()
+    end)
+  else
+    launch_plan_agy()
+  end
 end
 
 local function open_improvement_plan_editor(mb, plan_text)

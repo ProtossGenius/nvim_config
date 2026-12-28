@@ -1664,6 +1664,73 @@ local function commit_status_for_bug(id, cb)
   end)
 end
 
+function M.batch_update_bug_status(ids, action, cb)
+  local st = runtime.state
+  local dir = runtime.dir
+  local clean_ids = {}
+  local seen = {}
+  for _, raw_id in ipairs(ids or {}) do
+    local n = tonumber(raw_id)
+    if n and n > 0 and not seen[n] then
+      seen[n] = true
+      table.insert(clean_ids, n)
+    end
+  end
+  if #clean_ids == 0 or not action or action == '' then
+    if cb then
+      cb({ ok = true, updatedIds = {}, failedIds = {}, noop = true })
+    end
+    return
+  end
+  http_request_async('POST', '/api/bugs/batch-status', {
+    ids = clean_ids,
+    scope = 'admin',
+    action = action,
+  }, function(res)
+    if not res.ok or type(res.data) ~= 'table' or not res.data.ok then
+      local reason = format_http_error(res)
+      if cb then
+        cb({ ok = false, err = reason, updatedIds = {}, failedIds = clean_ids })
+      end
+      return
+    end
+    local updated_ids = type(res.data.updatedIds) == 'table' and res.data.updatedIds or clean_ids
+    local failed_ids = type(res.data.failedIds) == 'table' and res.data.failedIds or {}
+    local rev = tonumber(res.data.rev) or 0
+    if st and dir then
+      if rev > (tonumber(st.rev) or 0) then
+        st.rev = rev
+      end
+      for _, uid in ipairs(updated_ids) do
+        local n = tonumber(uid)
+        if n then
+          if action == 'delete' then
+            delete_local_bug(n, { defer_rebuild = true })
+          else
+            local meta = st.bugs and st.bugs[tostring(n)]
+            if meta then
+              meta.server_status = action
+              if meta.dirty_status == action then
+                meta.dirty_status = nil
+              end
+              meta.submit_error = nil
+              if rev > 0 then
+                meta.revision = rev
+              end
+              write_bug_file_and_refresh_buf(n, { fail_reason = '' })
+            end
+          end
+        end
+      end
+      save_state(dir, st)
+      M.rebuild_index_from_files()
+    end
+    if cb then
+      cb({ ok = true, action = action, updatedIds = updated_ids, failedIds = failed_ids, rev = rev })
+    end
+  end)
+end
+
 local function jump_uncommitted(bufnr, direction)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   local targets = {}
