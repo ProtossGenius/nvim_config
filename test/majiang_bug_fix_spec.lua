@@ -1,0 +1,409 @@
+-- Automated headless Neovim end-to-end regression spec for `majiang bug pull` hardening
+-- AND full `majiang bug fix` state machine (`user.majiang_bug` + `user.majiang_bug_fix`)!
+local mb = require('user.majiang_bug')
+local fix = require('user.majiang_bug_fix')
+
+local function assert_eq(actual, expected, msg)
+  if actual ~= expected then
+    error(string.format('%s: expected %s, got %s', msg or 'assert_eq', vim.inspect(expected), vim.inspect(actual)))
+  end
+end
+
+local function assert_true(cond, msg)
+  if not cond then
+    error(msg or 'assert_true failed')
+  end
+end
+
+local tmpdir = vim.fn.tempname() .. '_majiang_bug_fix_spec'
+local tmplock = vim.fn.tempname() .. '_bug_fix.lock.json'
+vim.fn.mkdir(tmpdir, 'p')
+
+local server_bugs = {
+  [201] = {
+    id = 201,
+    revision = 4,
+    title = '商店按钮点击无响应',
+    description = '点击购买后没有提示',
+    severity = 'block_progress',
+    status = 'open',
+    playerDeleted = false,
+    unreadForAdmin = 1,
+    updatedAt = 2000,
+    createdAt = 1000,
+    messages = {
+      { id = 11, senderName = '玩家甲', senderRole = 'player', audience = 'user', content = '在微信端必现', createdAt = 1500 },
+    },
+  },
+  [202] = {
+    id = 202,
+    revision = 2,
+    title = '背包界面字体重叠',
+    description = '小屏下文字重叠',
+    severity = 'unfriendly_ux',
+    status = 'waiting_fix',
+    playerDeleted = false,
+    unreadForAdmin = 0,
+    updatedAt = 3000,
+    createdAt = 1200,
+    messages = {
+      { id = 12, senderName = '玩家乙', senderRole = 'player', audience = 'user', content = 'iPhone mini 重叠', createdAt = 2500 },
+    },
+  },
+}
+
+local function make_summary(b)
+  local last_msg_id = 0
+  for _, m in ipairs(b.messages or {}) do
+    if m.id > last_msg_id then
+      last_msg_id = m.id
+    end
+  end
+  return {
+    id = b.id,
+    revision = b.revision,
+    lastMessageId = last_msg_id,
+    messageCount = #(b.messages or {}),
+    title = b.title,
+    description = b.description,
+    severity = b.severity,
+    status = b.status,
+    playerDeleted = b.playerDeleted,
+    unreadForAdmin = b.unreadForAdmin,
+    updatedAt = b.updatedAt,
+    createdAt = b.createdAt,
+  }
+end
+
+local function mock_http(_, url_path, body, cb)
+  if url_path:match('^/api/bugs/list') then
+    local out = {}
+    for _, sb in pairs(server_bugs) do
+      table.insert(out, make_summary(sb))
+    end
+    cb({ ok = true, status = 200, data = { ok = true, bugs = out, deletedIds = {}, rev = 10 } })
+    return
+  end
+  if url_path:match('^/api/bugs/batch%-detail') then
+    local items = {}
+    for _, id in ipairs((body and body.ids) or {}) do
+      local sb = server_bugs[id]
+      if sb then
+        table.insert(items, { bug = make_summary(sb), messages = vim.deepcopy(sb.messages) })
+      end
+    end
+    cb({ ok = true, status = 200, data = { ok = true, items = items } })
+    return
+  end
+  cb({ ok = false, status = 404, data = nil })
+end
+
+-- ============================================================
+-- 1. Verify `bug pull`: list forbids Insert mode + saving uncommitted draft adds [未提交]
+-- ============================================================
+local pull_buf = mb.open({
+  dir = tmpdir,
+  web_base = 'http://localhost:7567',
+  http_fn = mock_http,
+})
+mb.stop_timers()
+assert_eq(vim.bo[pull_buf].modifiable, false, 'Pull list buffer is non-modifiable')
+assert_eq(vim.bo[pull_buf].readonly, true, 'Pull list buffer is readonly')
+vim.api.nvim_feedkeys('i', 'x', false)
+assert_eq(vim.fn.mode(), 'n', 'Pressing i on pull list cannot enter Insert mode')
+
+-- Open sub-bug #201, write an uncommitted reply draft & save (:write) -> auto-adds [未提交] to bug file & index!
+mb.open_bug_buffer(201)
+local sub201 = vim.api.nvim_get_current_buf()
+local sub_lines = vim.api.nvim_buf_get_lines(sub201, 0, -1, false)
+vim.api.nvim_buf_set_lines(sub201, #sub_lines, #sub_lines, false, { '暂存未提交草稿回复' })
+vim.cmd('silent write')
+local saved_header_201 = vim.api.nvim_buf_get_lines(sub201, 0, 1, false)[1]
+assert_true(saved_header_201:find('%[未提交%]') ~= nil, 'Saving sub-bug with draft auto-appends [未提交] to header')
+local idx_text_after_save = table.concat(vim.api.nvim_buf_get_lines(pull_buf, 0, -1, false), '\n')
+assert_true(idx_text_after_save:find('#201%[4%] 商店按钮点击无响应.-%[未提交%]') ~= nil, 'Index list reflects [未提交] after saving draft')
+
+-- ============================================================
+-- 2. Verify Single-Instance Lock on `bug fix`
+-- ============================================================
+local opened_urls = {}
+local fix_buf, lerr = mb.open_fix({
+  dir = tmpdir,
+  lock_path = tmplock,
+  web_base = 'http://localhost:7567',
+  repo_root = '/Users/suremoon/workspace/majiang',
+  http_fn = mock_http,
+  open_url_fn = function(u)
+    table.insert(opened_urls, u)
+  end,
+})
+mb.stop_timers()
+assert_true(fix_buf ~= nil and lerr == nil, 'First open_fix acquires exclusive lock')
+
+-- Attempt duplicate lock acquisition while alive -> must fail!
+local ok2, err2 = fix.acquire_lock({ lock_path = tmplock })
+assert_eq(ok2, false, 'Second simultaneous bug fix must be rejected by lock')
+assert_true(tostring(err2):find('同时只能运行一个 bug fix', 1, true) ~= nil, 'Duplicate lock error message in Chinese')
+
+-- ============================================================
+-- 3. Verify `bug fix` List Layout: Read-Only, Top/Bottom Descriptions + Status Legend + [AI分析], Left Sign Column Checkboxes, - / = Toggle
+-- ============================================================
+vim.api.nvim_feedkeys('a', 'x', false)
+assert_eq(vim.fn.mode(), 'n', 'Pressing a on fix list cannot enter Insert mode')
+
+local flines = vim.api.nvim_buf_get_lines(fix_buf, 0, -1, false)
+assert_true(flines[1]:find('%[AI分析%]') ~= nil, 'Top bar contains [AI分析]')
+assert_true(flines[#flines]:find('%[AI分析%]') ~= nil, 'Bottom bar contains [AI分析]')
+assert_true(flines[2]:find('操作说明：', 1, true) ~= nil, 'Top has operation instructions')
+assert_true(flines[3]:find('状态说明：', 1, true) ~= nil, 'Top has status stage legend')
+assert_true(flines[#flines - 2]:find('操作说明：', 1, true) ~= nil, 'Bottom has operation instructions')
+assert_true(flines[#flines - 1]:find('状态说明：', 1, true) ~= nil, 'Bottom has status stage legend')
+
+local ns = vim.api.nvim_get_namespaces().majiang_bug_hl
+local function get_sign_on_bug(id)
+  local lines = vim.api.nvim_buf_get_lines(fix_buf, 0, -1, false)
+  for i, l in ipairs(lines) do
+    if l:match('^#' .. tostring(id) .. '%[') then
+      local marks = vim.api.nvim_buf_get_extmarks(fix_buf, ns, { i - 1, 0 }, { i - 1, -1 }, { details = true })
+      for _, m in ipairs(marks) do
+        if m[4] and m[4].sign_text then
+          return vim.trim(m[4].sign_text), i
+        end
+      end
+      return nil, i
+    end
+  end
+  return nil, nil
+end
+
+local sign201, row201 = get_sign_on_bug(201)
+local sign202, row202 = get_sign_on_bug(202)
+assert_eq(sign201, '☐', 'Bug #201 starts unchecked in left sign column')
+assert_eq(sign202, '☐', 'Bug #202 starts unchecked in left sign column')
+-- Verify checkbox symbol is NOT inside buffer text!
+assert_true(flines[row201]:find('☐', 1, true) == nil and flines[row201]:find('☑', 1, true) == nil, 'Checkbox is in sign column, NOT buffer text')
+
+-- Toggle #201 using `-` on its description line (row201 + 2), and toggle #202 using `=` on its status line (row202 + 1)!
+vim.api.nvim_win_set_cursor(0, { row201 + 2, 0 })
+vim.api.nvim_feedkeys('-', 'x', false)
+assert_eq(select(1, get_sign_on_bug(201)), '☑', 'Pressing - inside #201 description checks left sign box')
+
+vim.api.nvim_win_set_cursor(0, { row202 + 1, 0 })
+vim.api.nvim_feedkeys('=', 'x', false)
+assert_eq(select(1, get_sign_on_bug(202)), '☑', 'Pressing = inside #202 status line checks left sign box')
+assert_true(vim.api.nvim_buf_get_lines(fix_buf, 0, 1, false)[1]:find('已选 2 个', 1, true) ~= nil, 'Top bar shows 2 selected bugs')
+
+-- ============================================================
+-- 4. Verify Ctrl-P Style Picker Ordering (Analysis & Fix) + `x` Delete Secondary Confirm (`c` cancel, `x` delete)
+-- ============================================================
+fix.save_conv_store(tmpdir, {
+  last_analysis_id = 'conv-last-ana',
+  last_fix_id = 'conv-last-fix',
+  items = {
+    { id = 'conv-old-1', kind = 'analysis', brief = '最老会话', detail = 'old detail', last_output = 'old out', created_at = 100, updated_at = 100 },
+    { id = 'conv-mid-2', kind = 'analysis', brief = '中间会话', detail = 'mid detail', last_output = 'mid out', created_at = 200, updated_at = 200 },
+    { id = 'conv-new-3', kind = 'analysis', brief = '最新历史', detail = 'new detail', last_output = 'new out', created_at = 300, updated_at = 300 },
+    { id = 'conv-last-ana', kind = 'analysis', brief = '上次分析', detail = 'last ana', last_output = 'last ana out', created_at = 250, updated_at = 250 },
+    { id = 'conv-last-fix', kind = 'fix', brief = '上次修复', detail = 'last fix', last_output = 'last fix out', created_at = 280, updated_at = 280 },
+  },
+})
+
+local ana_entries, ana_default = fix.build_picker_entries(fix.load_conv_store(tmpdir), 'analysis', nil)
+assert_eq(ana_default, #ana_entries, 'Analysis picker defaults to bottom-most row')
+assert_eq(ana_entries[#ana_entries].id, 'conv-last-ana', 'Analysis bottom-most is last_analysis_id')
+assert_eq(ana_entries[#ana_entries - 1].id, '<new>', 'Analysis second-from-bottom is <new>')
+-- Going UP above <new>: newest (300) -> 280 -> 200 -> oldest (100)!
+assert_eq(ana_entries[#ana_entries - 2].id, 'conv-new-3', 'Right above <new> is newest remaining (300)')
+assert_eq(ana_entries[1].id, 'conv-old-1', 'Top-most row is oldest remaining (100)')
+
+local fix_entries, fix_default = fix.build_picker_entries(fix.load_conv_store(tmpdir), 'fix', 'conv-last-ana')
+assert_eq(fix_default, #fix_entries, 'Fix picker defaults to bottom-most row')
+assert_eq(fix_entries[#fix_entries].id, 'conv-last-ana', 'Fix bottom-most default is current analysis conv')
+assert_eq(fix_entries[#fix_entries - 1].id, 'conv-last-fix', 'Fix row above current is last_fix_id')
+assert_eq(fix_entries[#fix_entries - 2].id, '<new>', 'Fix row above last_fix_id is <new>')
+
+-- ============================================================
+-- 5. Verify Bottom-Up `### 继续改进` Extraction & Plan Parsing
+-- ============================================================
+local sample_plan_md = [[
+# PLAN 1 修复商店点击无响应
+## 原因
+按钮绑定缺失
+## 修改计划
+1. 修复绑定
+## 验收
+点击正常弹出
+## 回复
+### BUGID 201
+已修复商店点击无响应问题！
+
+# PLAN 2 修复背包小屏字体重叠
+## 原因
+宽度未适配
+## 修改计划
+1. 调整布局
+## 验收
+小屏无重叠
+## 回复
+### BUGID 202
+已优化小屏背包排版！
+]]
+local parsed_plans = fix.parse_improvement_plans(sample_plan_md)
+assert_eq(#parsed_plans, 2, 'Parsed exactly 2 plans')
+assert_eq(parsed_plans[1].title, '修复商店点击无响应')
+assert_eq(parsed_plans[1].replies[201], '已修复商店点击无响应问题！')
+assert_eq(parsed_plans[2].title, '修复背包小屏字体重叠')
+assert_eq(parsed_plans[2].replies[202], '已优化小屏背包排版！')
+
+local tricky_output = table.concat({
+  'AI 输出中提到了 ### 继续改进',
+  '### 继续改进',
+  '这里是前面AI自己举的例子（不应被读取！）',
+  '其余正文...',
+  '### 继续改进',
+  '请顺便把按钮间距加大 8px',
+}, '\n')
+assert_eq(
+  fix.extract_continue_improve_from_bottom(tricky_output),
+  '请顺便把按钮间距加大 8px',
+  'Bottom-up search extracts ONLY text after the LAST ### 继续改进 heading!'
+)
+
+-- ============================================================
+-- 6. End-to-End Full State Machine Drive (Mocked `:term` agy & snapshot)
+-- ============================================================
+local deleted_convs = {}
+local term_runs = {}
+local step_counter = 0
+
+local function write_out_json(cmd_list, payload)
+  for i, v in ipairs(cmd_list) do
+    if v == '--out-json' and cmd_list[i + 1] then
+      local f = io.open(cmd_list[i + 1], 'w')
+      f:write(vim.json.encode(payload))
+      f:close()
+      return
+    end
+  end
+end
+
+local function extract_flag(cmd_list, flag)
+  for i, v in ipairs(cmd_list) do
+    if v == flag and cmd_list[i + 1] then
+      return cmd_list[i + 1]
+    end
+  end
+  return nil
+end
+
+fix.set_hooks({
+  delete_conv_fn = function(cid)
+    table.insert(deleted_convs, cid)
+  end,
+  get_prompt_fn = function(_, name)
+    return '【MOCK_PROMPT:' .. tostring(name) .. '】'
+  end,
+  get_diff_comments_fn = function()
+    return '# version-diff 界面变更评审评论汇总\n\n## 界面路径：主界面 / 商店 (shop)\n- 按钮太偏左，请居中'
+  end,
+  run_term_fn = function(cmd_list, title, on_done)
+    step_counter = step_counter + 1
+    table.insert(term_runs, { step = step_counter, title = title, cmd = cmd_list })
+    local joined = table.concat(cmd_list, ' ')
+    if joined:find('agy%-headless%-runner%.mjs') then
+      local cid = extract_flag(cmd_list, '--conversation') or ('conv-new-' .. tostring(step_counter))
+      if title:find('调研分析', 1, true) then
+        write_out_json(cmd_list, { ok = true, conversationId = 'conv-ana-live', status = 'SUCCESS', response = sample_plan_md })
+      elseif title:find('继续改进', 1, true) then
+        write_out_json(cmd_list, { ok = true, conversationId = cid, status = 'SUCCESS', response = '已完成追加改进并重新编译 web+wx！' })
+      elseif title:find('根据网页评论修复', 1, true) then
+        write_out_json(cmd_list, { ok = true, conversationId = cid, status = 'SUCCESS', response = '已根据网页评论居中按钮并重新编译 web+wx！' })
+      else
+        write_out_json(cmd_list, { ok = true, conversationId = cid, status = 'SUCCESS', response = '已完成本 PLAN 修复与 web/wx 编译！' })
+      end
+      on_done(true, 0)
+    elseif joined:find('bug%-fix%-snapshot%.mjs') then
+      on_done(true, 0)
+    else
+      on_done(true, 0)
+    end
+  end,
+})
+
+-- Move cursor to [AI分析] on row 1 and press <C-]> -> opens Analysis Conversation Picker!
+local top_line = vim.api.nvim_buf_get_lines(fix_buf, 0, 1, false)[1]
+local ai_col = top_line:find('[AI分析]', 1, true)
+vim.api.nvim_win_set_cursor(0, { 1, ai_col })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
+
+-- Picker is now active! Cursor starts on bottom (`conv-last-ana`). Test `x` -> `c` (cancel), then move up to `conv-old-1` (row 1) -> `x` -> `x` (delete)!
+vim.api.nvim_feedkeys('x', 'x', false)
+vim.api.nvim_feedkeys('c', 'x', false)
+assert_eq(#deleted_convs, 0, 'Pressing c cancels conversation deletion')
+
+vim.api.nvim_win_set_cursor(0, { 1, 0 }) -- `conv-old-1`
+vim.api.nvim_feedkeys('x', 'x', false)
+vim.api.nvim_feedkeys('x', 'x', false)
+assert_eq(#deleted_convs, 1, 'Pressing x then x deletes selected conversation')
+assert_eq(deleted_convs[1], 'conv-old-1', 'Deleted exact conversation conv-old-1')
+
+-- Select bottom-most (`conv-last-ana`) via <CR> -> opens editable `01_analysis_prompt.md`!
+local picker_lines = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+vim.api.nvim_win_set_cursor(0, { #picker_lines, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+
+local prompt_buf = vim.api.nvim_get_current_buf()
+local prompt_text = table.concat(vim.api.nvim_buf_get_lines(prompt_buf, 0, -1, false), '\n')
+assert_true(prompt_text:find('BUG #201', 1, true) ~= nil and prompt_text:find('BUG #202', 1, true) ~= nil, 'Aggregated prompt contains both selected bugs')
+assert_true(prompt_text:find('在微信端必现', 1, true) ~= nil, 'Aggregated prompt includes chat messages')
+assert_true(prompt_text:find('【MOCK_PROMPT:analysis-bug】', 1, true) ~= nil, 'Aggregated prompt appends default analysis-bug prompt')
+assert_eq(vim.bo[prompt_buf].modifiable, true, 'Aggregated analysis prompt buffer is editable')
+
+-- Hit <C-CR> -> runs agy analysis -> opens editable `02_improvement_plan.md`!
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+local plan_buf = vim.api.nvim_get_current_buf()
+local plan_buf_text = table.concat(vim.api.nvim_buf_get_lines(plan_buf, 0, -1, false), '\n')
+assert_true(plan_buf_text:find('# PLAN 1 修复商店点击无响应', 1, true) ~= nil, 'Opened editable improvement plan generated by agy')
+
+-- Hit <C-CR> on plan buffer -> opens Fix Conversation Picker (default bottom = `conv-ana-live`) -> hit <CR> -> runs @STEP FIX_PER_PLAN PLAN 1!
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+
+local out1_buf = vim.api.nvim_get_current_buf()
+local out1_lines = vim.api.nvim_buf_get_lines(out1_buf, 0, -1, false)
+assert_true(table.concat(out1_lines, '\n'):find('### 继续改进', 1, true) ~= nil, 'PLAN 1 output appends ### 继续改进 at bottom')
+
+-- Add follow-up improvement text under ### 继续改进 -> <C-CR> sends follow-up to SAME fix_conv_id!
+vim.api.nvim_buf_set_lines(out1_buf, #out1_lines, #out1_lines, false, { '请再优化一下按钮阴影' })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+assert_eq(term_runs[#term_runs].title:find('继续改进', 1, true) ~= nil, true, 'Follow-up prompt triggered re-run on same fix conversation')
+assert_eq(extract_flag(term_runs[#term_runs].cmd, '--conversation'), 'conv-ana-live', 'Follow-up reuses exact same fix conversation ID')
+
+-- Leave ### 继续改进 empty -> <C-CR> enters @STEP snapshot -> opens browser version-diff + y/n/e popup!
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+assert_true(term_runs[#term_runs].title:find('@STEP snapshot', 1, true) ~= nil, 'Empty ### 继续改进 advances to @STEP snapshot')
+assert_true(opened_urls[#opened_urls]:find('/version-diff/?target=web&range=latest', 1, true) ~= nil, 'Opened browser version-diff URL after snapshot')
+
+-- Press `e` in snapshot decision modal -> fetches diff comments -> agy fixes & compiles -> auto-jumps BACK to @STEP snapshot!
+local runs_before_e = #term_runs
+vim.api.nvim_feedkeys('e', 'x', false)
+assert_eq(#term_runs, runs_before_e + 2, 'Pressing e runs agy comment-fix AND automatically jumps back to @STEP snapshot')
+assert_true(term_runs[runs_before_e + 1].title:find('根据网页评论修复', 1, true) ~= nil, 'First ran comment-fix agy task')
+assert_true(term_runs[runs_before_e + 2].title:find('@STEP snapshot', 1, true) ~= nil, 'Then jumped back to @STEP snapshot')
+
+-- Press `y` -> advances to @STEP FIX_PER_PLAN PLAN 2!
+vim.api.nvim_feedkeys('y', 'x', false)
+assert_true(term_runs[#term_runs].title:find('PLAN 2/2', 1, true) ~= nil, 'Pressing y advances to @STEP FIX_PER_PLAN PLAN 2/2')
+
+-- Leave PLAN 2 ### 继续改进 empty -> <C-CR> -> @STEP snapshot -> press `y` -> all done summary!
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+vim.api.nvim_feedkeys('y', 'x', false)
+local final_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+assert_true(final_text:find('全部 PLAN 已完成', 1, true) ~= nil, 'Reaches final summary after all plans approved')
+
+-- Cleanup lock & temp dir
+fix.release_lock()
+assert_eq(vim.fn.filereadable(tmplock), 0, 'Lock file cleanly removed on release_lock')
+mb.stop_timers()
+vim.fn.delete(tmpdir, 'rf')
+print('majiang_bug_fix_spec: ALL CHECKS PASSED!')

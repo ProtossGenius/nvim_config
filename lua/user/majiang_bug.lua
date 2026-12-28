@@ -18,6 +18,9 @@ local NS = vim.api.nvim_create_namespace('majiang_bug_hl')
 local REPLY_MARKER = '### 在下面填写你的回复'
 local OPEN_BROWSER_TAG = '[浏览器打开]'
 local VIEW_IN_PAGE_TAG = '[在页面中查看]'
+local AI_ANALYZE_TAG = '[AI分析]'
+local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Tab 切换状态或排序；光标移至 [AI分析] 按 Ctrl+] 启动 AI 分析；Ctrl+] 打开详情/网页；Ctrl+Enter 提交状态；[c/]c 跳转未提交；Ctrl+r 刷新。'
+local FIX_STATUS_HELP_LINE = '> 状态说明：[待确认]玩家新提交待主人确认 | [待处理]已确认待排查 | [等待修复]已定位待修复 | [处理中]正在修复中 | [等待验收]已修复待验收 | [已验收]验收通过 | [已关闭]无需修复/已归档 | [delete]永久删除工单'
 
 local STATUS_CYCLE = {
   { key = 'open', label = '待处理' },
@@ -76,6 +79,9 @@ local runtime = {
   open_url_fn = nil, -- injectable browser opener for automated specs
   pending_sort_key = nil,
   guard_in_progress = false,
+  fix_mode = false,
+  fix_selected_ids = {},
+  repo_root = nil,
 }
 
 local function real_norm(p)
@@ -222,13 +228,37 @@ function M.next_sort_key(cur_key)
   return cur_key == 'severity' and 'updated' or 'severity'
 end
 
+function M.count_selected_fix_bugs()
+  local n = 0
+  for _, v in pairs(runtime.fix_selected_ids or {}) do
+    if v then
+      n = n + 1
+    end
+  end
+  return n
+end
+
+function M.get_selected_fix_bug_ids()
+  local out = {}
+  for id, v in pairs(runtime.fix_selected_ids or {}) do
+    if v then
+      table.insert(out, tonumber(id))
+    end
+  end
+  table.sort(out)
+  return out
+end
+
 function M.format_sort_line(sort_key)
   local lbl = SORT_KEY_TO_LABEL[sort_key] or '更新时间'
+  if runtime.fix_mode then
+    return string.format('# [按%s排序]  %s (已选 %d 个)', lbl, AI_ANALYZE_TAG, M.count_selected_fix_bugs())
+  end
   return string.format('# [按%s排序]', lbl)
 end
 
 function M.parse_sort_line(line)
-  local lbl = tostring(line or ''):match('^#%s*%[按(.-)排序%]%s*$')
+  local lbl = tostring(line or ''):match('^#%s*%[按(.-)排序%]')
   if not lbl then
     return nil
   end
@@ -253,7 +283,7 @@ function M.format_bug_header(meta)
   if new_cnt > 0 then
     table.insert(parts, string.format('[%d*新回复]', new_cnt))
   end
-  if meta.dirty_status and meta.dirty_status ~= meta.server_status then
+  if (meta.dirty_status and meta.dirty_status ~= meta.server_status) or meta.has_uncommitted_draft then
     table.insert(parts, '[未提交]')
   end
   return table.concat(parts, ' ')
@@ -421,6 +451,10 @@ function M.render_index_lines(dir, st, display_sort_key)
   local sort_line = M.format_sort_line(sort_key)
   local entries = sorted_bug_ids_from_files(dir, st, st.sort_by or 'updated')
   local out = { sort_line }
+  if runtime.fix_mode then
+    table.insert(out, FIX_OP_HELP_LINE)
+    table.insert(out, FIX_STATUS_HELP_LINE)
+  end
   if #entries == 0 then
     table.insert(out, '')
     table.insert(out, '（暂无未删除的 Bug 记录，按 Ctrl+r 刷新）')
@@ -435,6 +469,10 @@ function M.render_index_lines(dir, st, display_sort_key)
     end
   end
   table.insert(out, '')
+  if runtime.fix_mode then
+    table.insert(out, FIX_OP_HELP_LINE)
+    table.insert(out, FIX_STATUS_HELP_LINE)
+  end
   table.insert(out, sort_line)
   return out
 end
@@ -491,6 +529,24 @@ function M.setup_highlights()
     fg = '#c4b5fd',
     bold = true,
   })
+  vim.api.nvim_set_hl(0, 'MajiangBugAiAction', {
+    fg = '#111827',
+    bg = '#4ade80',
+    ctermfg = 'Black',
+    ctermbg = 'Green',
+    bold = true,
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugHelpDesc', {
+    fg = '#94a3b8',
+    italic = true,
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugCheckOn', {
+    fg = '#4ade80',
+    bold = true,
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugCheckOff', {
+    fg = '#64748b',
+  })
 end
 
 function M.apply_buffer_highlights(bufnr)
@@ -500,6 +556,7 @@ function M.apply_buffer_highlights(bufnr)
   M.setup_highlights()
   vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local is_fix_index = (vim.b[bufnr].majiang_bug_kind == 'index') and runtime.fix_mode
   local function hl_pattern(row0, line, pat, group)
     local start_idx = 1
     while true do
@@ -520,10 +577,22 @@ function M.apply_buffer_highlights(bufnr)
     local row0 = i - 1
     if line:match('^#%s*%[按.-排序%]') then
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, { end_col = #line, hl_group = 'MajiangBugSortBar', priority = 180 })
+      hl_pattern(row0, line, '%[AI分析%]', 'MajiangBugAiAction')
+    elseif line:match('^>%s*操作说明：') or line:match('^>%s*状态说明：') then
+      vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, { end_col = #line, hl_group = 'MajiangBugHelpDesc', priority = 170 })
     elseif line:match('^#%d+%[%d+%]') then
       hl_pattern(row0, line, '^#%d+%[%d+%]', 'MajiangBugId')
       hl_pattern(row0, line, '%[%d+%*新回复%]', 'MajiangBugNewReply')
       hl_pattern(row0, line, '%[未提交%]', 'MajiangBugUncommitted')
+      if is_fix_index then
+        local bid = tonumber(line:match('^#(%d+)%[%d+%]'))
+        local checked = bid and runtime.fix_selected_ids[bid] == true
+        vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
+          sign_text = checked and '☑' or '☐',
+          sign_hl_group = checked and 'MajiangBugCheckOn' or 'MajiangBugCheckOff',
+          priority = 250,
+        })
+      end
     elseif line:match('^%- %[.-%]') then
       local s, e, lbl = line:find('%[(.-)%]', 3)
       if s then
@@ -732,14 +801,18 @@ local function set_buf_lines_preserving_cursor(bufnr, new_lines, make_modifiable
     end
   end
   local prev_mod = vim.bo[bufnr].modifiable
+  local prev_ro = vim.bo[bufnr].readonly
   runtime.guard_in_progress = true
+  vim.bo[bufnr].readonly = false
   vim.bo[bufnr].modifiable = true
   vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, new_lines)
   vim.bo[bufnr].modified = false
   if make_modifiable ~= nil then
     vim.bo[bufnr].modifiable = make_modifiable
+    vim.bo[bufnr].readonly = not make_modifiable
   else
     vim.bo[bufnr].modifiable = prev_mod
+    vim.bo[bufnr].readonly = prev_ro
   end
   runtime.guard_in_progress = false
   for w, cur in pairs(win_cursors) do
@@ -976,6 +1049,7 @@ function M.sync_incremental(opts, cb)
             severity = tostring(bug_obj.severity or 'unfriendly_ux'),
             server_status = tostring(bug_obj.status or 'open'),
             dirty_status = dirty_status,
+            has_uncommitted_draft = prev and prev.has_uncommitted_draft or false,
             player_deleted = false,
             updated_at = tonumber(bug_obj.updatedAt) or 0,
             created_at = tonumber(bug_obj.createdAt) or 0,
@@ -1066,6 +1140,7 @@ function M.refresh_single_bug(id, cb)
       severity = tostring(b.severity or 'unfriendly_ux'),
       server_status = tostring(b.status or 'open'),
       dirty_status = dirty_status,
+      has_uncommitted_draft = prev and prev.has_uncommitted_draft or false,
       player_deleted = false,
       updated_at = tonumber(b.updatedAt) or 0,
       created_at = tonumber(b.createdAt) or 0,
@@ -1158,6 +1233,11 @@ end
 -- ==========================
 -- Cursor Context & Actions (Index List & Sub-Bug Page)
 -- ==========================
+local function is_help_legend_line(line)
+  local s = tostring(line or '')
+  return s:match('^>%s*操作说明：') ~= nil or s:match('^>%s*状态说明：') ~= nil
+end
+
 local function bug_id_at_index_cursor(bufnr)
   local row = vim.api.nvim_win_get_cursor(0)[1]
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
@@ -1165,12 +1245,15 @@ local function bug_id_at_index_cursor(bufnr)
   if M.parse_sort_line(cur_line) then
     return nil, 'sort_bar', row
   end
+  if is_help_legend_line(cur_line) then
+    return nil, 'help', row
+  end
   for r = row, 1, -1 do
     local id_str = (lines[r] or ''):match('^#(%d+)%[%d+%]')
     if id_str then
       return tonumber(id_str), 'bug', r
     end
-    if M.parse_sort_line(lines[r] or '') then
+    if M.parse_sort_line(lines[r] or '') or is_help_legend_line(lines[r] or '') then
       return nil, 'none', row
     end
   end
@@ -1333,6 +1416,7 @@ function M.submit_sub_bug_reply_and_status(bufnr, id, cb)
     if not has_status_change then
       meta.submit_error = nil
       meta.new_reply_count = 0
+      meta.has_uncommitted_draft = false
       save_state(runtime.dir, st)
       write_bug_file_and_refresh_buf(id, { draft = '', fail_reason = '' })
       M.refresh_single_bug(id, function()
@@ -1364,6 +1448,7 @@ function M.submit_sub_bug_reply_and_status(bufnr, id, cb)
       end
       meta.server_status = (sres.data.bug and sres.data.bug.status) or target_action
       meta.dirty_status = nil
+      meta.has_uncommitted_draft = false
       meta.submit_error = nil
       meta.new_reply_count = 0
       save_state(runtime.dir, st)
@@ -1416,11 +1501,56 @@ end
 local function attach_index_buffer(bufnr)
   vim.bo[bufnr].filetype = 'markdown'
   vim.bo[bufnr].modifiable = false
+  vim.bo[bufnr].readonly = true
   vim.bo[bufnr].swapfile = false
   vim.b[bufnr].majiang_bug_kind = 'index'
 
+  if runtime.fix_mode then
+    pcall(function()
+      vim.wo.signcolumn = 'yes:2'
+    end)
+  end
+
   local map = function(mode, lhs, rhs, desc)
     vim.keymap.set(mode, lhs, rhs, { buffer = bufnr, noremap = true, silent = true, desc = desc })
+  end
+
+  -- Strictly forbid manual editing & entering Insert mode on the list buffer (both pull & fix)!
+  local blocked_normal = { 'i', 'I', 'a', 'A', 'o', 'O', 'c', 'C', 'cc', 's', 'S', 'r', 'R', 'x', 'X', 'd', 'D', 'dd', 'p', 'P', 'u', 'gI', 'gi', '<Insert>' }
+  for _, k in ipairs(blocked_normal) do
+    map('n', k, '<Nop>', 'Majiang Bug: 列表页禁止手工编辑与进入插入模式')
+  end
+  for _, k in ipairs({ 'i', 'I', 'a', 'A', 'c', 's', 'd', 'x', 'r', 'p', 'P' }) do
+    map('x', k, '<Nop>', 'Majiang Bug: 列表页禁止手工编辑')
+  end
+  local idx_aug = vim.api.nvim_create_augroup('MajiangBugIndexNoInsert_' .. tostring(bufnr), { clear = true })
+  vim.api.nvim_create_autocmd('InsertEnter', {
+    group = idx_aug,
+    buffer = bufnr,
+    callback = function()
+      vim.schedule(function()
+        if vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_get_current_buf() == bufnr then
+          vim.cmd('stopinsert')
+        end
+      end)
+    end,
+  })
+
+  if runtime.fix_mode then
+    local function toggle_fix_checkbox()
+      local id, kind = bug_id_at_index_cursor(bufnr)
+      if kind ~= 'bug' or not id then
+        return
+      end
+      if runtime.fix_selected_ids[id] then
+        runtime.fix_selected_ids[id] = nil
+      else
+        runtime.fix_selected_ids[id] = true
+      end
+      M.rebuild_index_from_files()
+    end
+    map('n', '-', toggle_fix_checkbox, 'Majiang Bug Fix: 切换当前 Bug 左侧复选框选中状态')
+    map('n', '=', toggle_fix_checkbox, 'Majiang Bug Fix: 切换当前 Bug 左侧复选框选中状态')
   end
 
   map('n', '<Tab>', function()
@@ -1445,6 +1575,11 @@ local function attach_index_buffer(bufnr)
   map('n', '<C-]>', function()
     local id, kind = bug_id_at_index_cursor(bufnr)
     if kind == 'sort_bar' then
+      if runtime.fix_mode and cursor_is_on_tag(AI_ANALYZE_TAG) then
+        local fixer = require('user.majiang_bug_fix')
+        fixer.start_ai_analysis_flow(M, M.get_selected_fix_bug_ids(), { repo_root = runtime.repo_root })
+        return
+      end
       local target_sort = runtime.pending_sort_key or M.parse_sort_line(vim.api.nvim_get_current_line()) or 'updated'
       runtime.state.sort_by = target_sort
       runtime.pending_sort_key = nil
@@ -1461,7 +1596,7 @@ local function attach_index_buffer(bufnr)
       return
     end
     M.open_bug_buffer(id)
-  end, 'Majiang Bug: 应用排序 / 浏览器打开 / 打开子页面')
+  end, 'Majiang Bug: 启动AI分析 / 应用排序 / 浏览器打开 / 打开子页面')
 
   local function commit_current()
     local id = bug_id_at_index_cursor(bufnr)
@@ -1557,6 +1692,42 @@ local function attach_sub_bug_buffer(bufnr, id)
       M.apply_buffer_highlights(bufnr)
     end,
   })
+  -- When saving a sub-bug buffer without submitting, automatically mark header with [未提交] and sync index list!
+  vim.api.nvim_create_autocmd('BufWritePre', {
+    group = aug,
+    buffer = bufnr,
+    callback = function()
+      if runtime.guard_in_progress then
+        return
+      end
+      local st = runtime.state
+      local meta = st and st.bugs[tostring(id)]
+      if not meta then
+        return
+      end
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local _, _, raw_draft = M.extract_reply_draft_from_lines(lines)
+      meta.has_uncommitted_draft = (vim.trim(raw_draft or '') ~= '')
+      local expected_header = M.format_bug_header(meta)
+      if lines[1] ~= expected_header then
+        runtime.guard_in_progress = true
+        vim.api.nvim_buf_set_lines(bufnr, 0, 1, false, { expected_header })
+        runtime.guard_in_progress = false
+      end
+      save_state(runtime.dir, st)
+      M.apply_buffer_highlights(bufnr)
+    end,
+  })
+  vim.api.nvim_create_autocmd('BufWritePost', {
+    group = aug,
+    buffer = bufnr,
+    callback = function()
+      if runtime.guard_in_progress then
+        return
+      end
+      M.rebuild_index_from_files()
+    end,
+  })
 
   map('n', '<Tab>', function()
     toggle_bug_status_local(id)
@@ -1646,6 +1817,32 @@ function M.open_bug_buffer(id)
 end
 
 function M.open(opts)
+  opts = opts or {}
+  runtime.fix_mode = false
+  runtime.fix_selected_ids = {}
+  runtime.repo_root = opts.repo_root or runtime.repo_root
+  M.init_workspace(opts)
+  M.rebuild_index_from_files()
+  local bufnr = M.open_index_buffer()
+  M.start_timers()
+  M.sync_incremental({ force_render = true })
+  return bufnr
+end
+
+function M.open_fix(opts)
+  opts = opts or {}
+  local fixer = require('user.majiang_bug_fix')
+  local ok, lock_err = fixer.acquire_lock(opts)
+  if not ok then
+    vim.notify('[majiang bug fix] ❌ ' .. tostring(lock_err), vim.log.levels.ERROR)
+    if opts.throw_on_lock_error then
+      error(tostring(lock_err))
+    end
+    return nil, lock_err
+  end
+  runtime.fix_mode = true
+  runtime.fix_selected_ids = {}
+  runtime.repo_root = opts.repo_root or vim.env.MAJIANG_REPO_ROOT or runtime.repo_root
   M.init_workspace(opts)
   M.rebuild_index_from_files()
   local bufnr = M.open_index_buffer()
@@ -1678,6 +1875,10 @@ function M.setup()
   vim.api.nvim_create_user_command('MajiangBugPull', function()
     M.open({})
   end, { desc = '增量拉取并打开 Majiang Bug 管理列表' })
+
+  vim.api.nvim_create_user_command('MajiangBugFix', function()
+    M.open_fix({})
+  end, { desc = '启动 Majiang Bug 批量勾选与 AI 全流程修复（单实例锁）' })
 
   vim.api.nvim_create_user_command('MajiangBugRefresh', function()
     if not runtime.dir then
@@ -1717,6 +1918,10 @@ function M.setup()
     group = aug,
     callback = function()
       M.stop_timers()
+      local ok, fixer = pcall(require, 'user.majiang_bug_fix')
+      if ok and fixer and fixer.release_lock then
+        fixer.release_lock()
+      end
     end,
   })
 end
