@@ -19,7 +19,7 @@ local REPLY_MARKER = '### 在下面填写你的回复'
 local OPEN_BROWSER_TAG = '[浏览器打开]'
 local VIEW_IN_PAGE_TAG = '[在页面中查看]'
 local AI_ANALYZE_TAG = '[AI分析]'
-local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Tab 切换状态或排序；光标移至 [AI分析] 按 Ctrl+] 启动 AI 分析；Ctrl+] 打开详情/网页；Ctrl+Enter 提交状态；[c/]c 跳转未提交；Ctrl+r 刷新。'
+local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Tab 切换状态或排序；回车或 Ctrl+] 打开详情（[浏览器打开] 处按 Ctrl+] 打开网页）；光标移至 [AI分析] 按 Ctrl+] 启动 AI 分析；Ctrl+Enter 提交状态；[c/]c 跳转未提交；Ctrl+r 刷新。'
 local FIX_STATUS_HELP_LINE = '> 状态说明：[待确认]玩家新提交待主人确认 | [待处理]已确认待排查 | [等待修复]已定位待修复 | [处理中]正在修复中 | [等待验收]已修复待验收 | [已验收]验收通过 | [已关闭]无需修复/已归档 | [delete]永久删除工单'
 
 local STATUS_CYCLE = {
@@ -1571,6 +1571,13 @@ local function attach_index_buffer(bufnr)
       toggle_bug_status_local(id)
     end
   end, 'Majiang Bug: 切换排序方式或切换工单状态')
+
+  map('n', '<CR>', function()
+    local id, kind = bug_id_at_index_cursor(bufnr)
+    if kind == 'bug' and id then
+      M.open_bug_buffer(id)
+    end
+  end, 'Majiang Bug: 在当前 Bug 范围内按回车打开详情')
 
   map('n', '<C-]>', function()
     local id, kind = bug_id_at_index_cursor(bufnr)

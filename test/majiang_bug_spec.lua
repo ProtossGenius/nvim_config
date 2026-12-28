@@ -286,6 +286,19 @@ vim.api.nvim_win_set_cursor(0, { row_101 + 1, col_open })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)
 assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Ctrl+] on [浏览器打开] opens web game ?bugId=101')
 
+-- Pressing <CR> on sort bar stays on index; pressing <CR> inside bug #101 range (description line) opens bug #101 detail directly!
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Enter on sort bar stays in index list')
+
+vim.api.nvim_win_set_cursor(0, { row_101 + 2, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+local sub_buf_cr = vim.api.nvim_get_current_buf()
+assert_eq(vim.b[sub_buf_cr].majiang_bug_kind, 'detail', 'Enter inside bug description opens sub-bug detail buffer')
+assert_eq(vim.b[sub_buf_cr].majiang_bug_id, 101, 'Enter opened bug #101 detail')
+vim.api.nvim_feedkeys('-', 'x', false)
+assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Pressing - returns to index list after Enter open')
+
 -- 6. Open sub-page #101 via <C-]>, test `@` reply (audience=user) vs non-`@` reply (audience=ai), error tag, & delete returning to list
 vim.api.nvim_win_set_cursor(0, { row_101, 0 })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-]>', true, false, true), 'x', false)

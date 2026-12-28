@@ -193,6 +193,21 @@ vim.api.nvim_feedkeys('=', 'x', false)
 assert_eq(select(1, get_sign_on_bug(202)), '☑', 'Pressing = inside #202 status line checks left sign box')
 assert_true(vim.api.nvim_buf_get_lines(fix_buf, 0, 1, false)[1]:find('已选 2 个', 1, true) ~= nil, 'Top bar shows 2 selected bugs')
 
+-- Pressing <CR> on help/sort bar stays on fix list; pressing <CR> inside bug #201 range opens #201 detail and `-` returns cleanly!
+vim.api.nvim_win_set_cursor(0, { 2, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(vim.api.nvim_get_current_buf(), fix_buf, 'Enter on help line stays in fix list')
+
+vim.api.nvim_win_set_cursor(0, { row201 + 2, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+local fix_sub_201 = vim.api.nvim_get_current_buf()
+assert_eq(vim.b[fix_sub_201].majiang_bug_kind, 'detail', 'Enter inside #201 range in fix mode opens detail buffer')
+assert_eq(vim.b[fix_sub_201].majiang_bug_id, 201, 'Enter opened #201 detail in fix mode')
+vim.api.nvim_feedkeys('-', 'x', false)
+assert_eq(vim.api.nvim_get_current_buf(), fix_buf, 'Pressing - returns to fix list with selections preserved')
+assert_eq(select(1, get_sign_on_bug(201)), '☑', 'Selection on #201 preserved after viewing detail via Enter')
+assert_eq(select(1, get_sign_on_bug(202)), '☑', 'Selection on #202 preserved after viewing detail via Enter')
+
 -- ============================================================
 -- 4. Verify Ctrl-P Style Picker Ordering (Analysis & Fix) + `x` Delete Secondary Confirm (`c` cancel, `x` delete)
 -- ============================================================
