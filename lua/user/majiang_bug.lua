@@ -21,7 +21,7 @@ local VIEW_IN_PAGE_TAG = '[在页面中查看]'
 local JUMP_GAME_SCENE_TAG = '[跳进游戏画面]'
 local AI_ANALYZE_TAG = '[AI分析]'
 local DEFAULT_PAGE_LIMIT = 50
-local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter 提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
+local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter（或 <leader>+回车）提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
 local FIX_STATUS_HELP_LINE = '> 状态说明：[待确认]玩家新提交待主人确认 | [待处理]已确认待排查 | [等待修复]已定位待修复 | [处理中]正在修复中 | [等待验收]已修复待验收 | [已验收]验收通过 | [已关闭]无需修复/已归档 | [delete]永久删除工单'
 
 local STATUS_CYCLE = {
@@ -433,8 +433,17 @@ local function sorted_bug_ids_from_files(dir, st, sort_by)
   for _, fp in ipairs(files) do
     local parsed = M.parse_bug_file_for_list(fp)
     if parsed then
-      local meta = st.bugs[tostring(parsed.id)] or {}
-      if not meta.player_deleted then
+      local meta = st.bugs[tostring(parsed.id)]
+      if not meta or meta.player_deleted or meta.server_status == 'deleted' then
+        -- Purge deleted / orphan local markdown file so deleted bugs never appear in list!
+        pcall(os.remove, fp)
+        if st.bugs then
+          st.bugs[tostring(parsed.id)] = nil
+        end
+        if runtime.fix_selected_ids then
+          runtime.fix_selected_ids[tonumber(parsed.id)] = nil
+        end
+      else
         parsed.updated_at = tonumber(meta.updated_at) or 0
         parsed.severity_weight = SEVERITY_WEIGHT[tostring(meta.severity or 'unfriendly_ux')] or 2
         table.insert(entries, parsed)
@@ -962,20 +971,89 @@ local function build_known_cursors(st)
   return known
 end
 
-local function delete_local_bug(id)
+local function find_bug_bufs(id, fp)
+  local num_id = tonumber(id)
+  local out = {}
+  local seen = {}
+  local by_path = fp and find_buf_by_path(fp) or nil
+  if by_path and vim.api.nvim_buf_is_valid(by_path) then
+    seen[by_path] = true
+    table.insert(out, by_path)
+  end
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_valid(b) and not seen[b] then
+      if num_id and tonumber(vim.b[b].majiang_bug_id) == num_id then
+        seen[b] = true
+        table.insert(out, b)
+      end
+    end
+  end
+  return out
+end
+
+local function delete_local_bug(id, opts)
+  opts = opts or {}
+  local num_id = tonumber(id)
+  if not num_id then
+    return false
+  end
   local dir = runtime.dir
   local st = runtime.state
-  st.bugs[tostring(id)] = nil
-  local fp = bug_file_path(dir, id)
-  pcall(os.remove, fp)
-  local b = find_buf_by_path(fp)
-  if b and vim.api.nvim_buf_is_valid(b) then
-    local was_cur = (vim.api.nvim_get_current_buf() == b)
-    if was_cur then
-      M.open_index_buffer()
-    end
-    pcall(vim.api.nvim_buf_delete, b, { force = true })
+  local fp = dir and bug_file_path(dir, num_id) or nil
+  -- Find all loaded buffers for this bug BEFORE removing the file from disk (avoids realpath nil on macOS)
+  local bufs = find_bug_bufs(num_id, fp)
+
+  local existed_in_state = (st and st.bugs and st.bugs[tostring(num_id)] ~= nil) or false
+  if st and st.bugs then
+    st.bugs[tostring(num_id)] = nil
   end
+  if runtime.fix_selected_ids then
+    runtime.fix_selected_ids[num_id] = nil
+  end
+
+  local existed_on_disk = fp ~= nil and (vim.fn.filereadable(fp) == 1)
+  if fp then
+    pcall(os.remove, fp)
+  end
+
+  -- Persist state & rebuild index.md BEFORE switching windows back to index so the deleted bug is already gone!
+  if not opts.defer_rebuild and dir and st then
+    save_state(dir, st)
+    M.rebuild_index_from_files()
+  end
+
+  local idx_fp = dir and index_path(dir) or nil
+  local idx_buf = idx_fp and find_buf_by_path(idx_fp) or nil
+  local cur_win = vim.api.nvim_get_current_win()
+  for _, b in ipairs(bufs) do
+    if vim.api.nvim_buf_is_valid(b) then
+      -- Clear modified flag so returning to index never fails with E37
+      pcall(function()
+        vim.bo[b].modified = false
+      end)
+      local wins_showing = {}
+      for _, w in ipairs(vim.api.nvim_list_wins()) do
+        if vim.api.nvim_win_is_valid(w) and vim.api.nvim_win_get_buf(w) == b then
+          table.insert(wins_showing, w)
+        end
+      end
+      for _, w in ipairs(wins_showing) do
+        if w == cur_win then
+          idx_buf = M.open_index_buffer()
+        else
+          if not (idx_buf and vim.api.nvim_buf_is_valid(idx_buf)) and idx_fp then
+            vim.api.nvim_win_call(w, function()
+              idx_buf = M.open_index_buffer()
+            end)
+          elseif idx_buf and vim.api.nvim_buf_is_valid(idx_buf) then
+            pcall(vim.api.nvim_win_set_buf, w, idx_buf)
+          end
+        end
+      end
+      pcall(vim.api.nvim_buf_delete, b, { force = true })
+    end
+  end
+  return existed_in_state or existed_on_disk or (#bufs > 0)
 end
 
 function M.sync_incremental(opts, cb)
@@ -1009,6 +1087,8 @@ function M.sync_incremental(opts, cb)
   local deleted_count = 0
   local active_changed_ids = {}
   local summary_by_id = {}
+  local server_page_ids = {}
+  local all_pages_have_page_ids = true
   local total_count = 0
   local total_pages = 1
   local fetched_pages = 0
@@ -1032,7 +1112,8 @@ function M.sync_incremental(opts, cb)
       return
     end
 
-    -- Also if non-incremental full pull (known was empty), remove stale local bugs not in full non-deleted response
+    -- Also if non-incremental full pull (known was empty), OR if every page reported authoritative pageIds,
+    -- purge any local bug not present on the server so deleted tickets never linger locally!
     if #known == 0 then
       local present = {}
       for _, id in ipairs(active_changed_ids) do
@@ -1040,8 +1121,29 @@ function M.sync_incremental(opts, cb)
       end
       for k, _ in pairs(vim.deepcopy(st.bugs)) do
         if not present[k] then
-          delete_local_bug(tonumber(k))
-          changed = true
+          if delete_local_bug(tonumber(k), { defer_rebuild = true }) then
+            deleted_count = deleted_count + 1
+            changed = true
+          end
+        end
+      end
+    elseif all_pages_have_page_ids and fetched_pages >= total_pages then
+      local live = {}
+      for pid, _ in pairs(server_page_ids) do
+        live[tostring(pid)] = true
+      end
+      for _, id in ipairs(active_changed_ids) do
+        live[tostring(id)] = true
+      end
+      for k, _ in pairs(vim.deepcopy(st.bugs)) do
+        if not live[k] then
+          if delete_local_bug(tonumber(k), { defer_rebuild = true }) then
+            if not deleted_seen[tonumber(k)] then
+              deleted_seen[tonumber(k)] = true
+              deleted_count = deleted_count + 1
+            end
+            changed = true
+          end
         end
       end
     end
@@ -1242,14 +1344,24 @@ function M.sync_incremental(opts, cb)
         total_pages = math.max(1, math.ceil(total_count / eff_limit))
       end
 
+      if type(data.pageIds) == 'table' then
+        for _, pid in ipairs(data.pageIds) do
+          local pnum = tonumber(pid)
+          if pnum and pnum > 0 then
+            server_page_ids[pnum] = true
+          end
+        end
+      else
+        all_pages_have_page_ids = false
+      end
+
       local deleted_ids = type(data.deletedIds) == 'table' and data.deletedIds or {}
       for _, did in ipairs(deleted_ids) do
         local dnum = tonumber(did)
         if dnum and not deleted_seen[dnum] then
           deleted_seen[dnum] = true
-          deleted_count = deleted_count + 1
-          if st.bugs[tostring(dnum)] then
-            delete_local_bug(dnum)
+          if delete_local_bug(dnum, { defer_rebuild = true }) then
+            deleted_count = deleted_count + 1
             changed = true
           end
         end
@@ -1259,9 +1371,13 @@ function M.sync_incremental(opts, cb)
       for _, b in ipairs(returned_bugs) do
         local id = tonumber(b.id)
         if id and id > 0 then
-          if b.playerDeleted then
-            if st.bugs[tostring(id)] then
-              delete_local_bug(id)
+          if b.playerDeleted or tostring(b.status or '') == 'deleted' then
+            server_page_ids[id] = nil
+            if delete_local_bug(id, { defer_rebuild = true }) then
+              if not deleted_seen[id] then
+                deleted_seen[id] = true
+                deleted_count = deleted_count + 1
+              end
               changed = true
             end
           elseif not summary_by_id[id] then
@@ -1301,21 +1417,19 @@ function M.refresh_single_bug(id, cb)
       local reason = format_http_error(res)
       if res.status == 404 then
         delete_local_bug(id)
-        save_state(dir, st)
-        M.rebuild_index_from_files()
+        echo_status_msg(string.format('[majiang bug] 工单 #%d 已被删除，已从本地移除并返回列表', id), 'WarningMsg')
       else
         vim.notify('[majiang bug] 刷新工单 #' .. tostring(id) .. ' 失败：' .. reason, vim.log.levels.ERROR)
       end
       if cb then
-        cb({ ok = false, err = reason })
+        cb({ ok = res.status == 404, deleted = res.status == 404, err = reason })
       end
       return
     end
     local b = res.data.bug
-    if b.playerDeleted then
+    if b.playerDeleted or tostring(b.status or '') == 'deleted' then
       delete_local_bug(id)
-      save_state(dir, st)
-      M.rebuild_index_from_files()
+      echo_status_msg(string.format('[majiang bug] 工单 #%d 已被删除，已从本地移除并返回列表', id), 'WarningMsg')
       if cb then
         cb({ ok = true, deleted = true })
       end
@@ -1504,6 +1618,15 @@ local function commit_status_for_bug(id, cb)
     action = target_action,
   }, function(res)
     if not res.ok or type(res.data) ~= 'table' or not res.data.ok then
+      -- 404 means already deleted on server: purge locally and remove from list!
+      if res.status == 404 then
+        delete_local_bug(id)
+        echo_status_msg(string.format('[majiang bug] 工单 #%d 已被删除，已从本地移除', id), 'MoreMsg')
+        if cb then
+          cb({ ok = true, deleted = true })
+        end
+        return
+      end
       local reason = format_http_error(res)
       meta.submit_error = reason
       write_bug_file_and_refresh_buf(id, { fail_reason = reason })
@@ -1515,9 +1638,7 @@ local function commit_status_for_bug(id, cb)
     end
     if target_action == 'delete' then
       delete_local_bug(id)
-      save_state(runtime.dir, st)
-      M.rebuild_index_from_files()
-      vim.notify(string.format('[majiang bug] 已删除工单 #%d', id), vim.log.levels.INFO)
+      echo_status_msg(string.format('[majiang bug] 已删除工单 #%d 并从本地移除', id), 'MoreMsg')
       if cb then
         cb({ ok = true, deleted = true })
       end
@@ -1671,14 +1792,21 @@ function M.submit_sub_bug_reply_and_status(bufnr, id, cb)
       action = target_action,
     }, function(sres)
       if not sres.ok or type(sres.data) ~= 'table' or not sres.data.ok then
+        -- 404 means ticket already deleted on server -> purge locally and return straight to list!
+        if sres.status == 404 then
+          delete_local_bug(id)
+          echo_status_msg(string.format('[majiang bug] 工单 #%d 已被删除，已清理本地文件并返回列表', id), 'MoreMsg')
+          if cb then
+            cb({ ok = true, deleted = true })
+          end
+          return
+        end
         finish_fail(format_http_error(sres))
         return
       end
       if target_action == 'delete' then
         delete_local_bug(id)
-        save_state(runtime.dir, st)
-        M.rebuild_index_from_files()
-        vim.notify(string.format('[majiang bug] 已删除工单 #%d 并返回列表', id), vim.log.levels.INFO)
+        echo_status_msg(string.format('[majiang bug] 已删除工单 #%d 并返回列表', id), 'MoreMsg')
         if cb then
           cb({ ok = true, deleted = true })
         end
@@ -1700,7 +1828,8 @@ function M.submit_sub_bug_reply_and_status(bufnr, id, cb)
     end)
   end
 
-  if has_reply then
+  -- When deleting a bug, skip posting any draft reply and delete immediately
+  if has_reply and meta.dirty_status ~= 'delete' then
     local send_to_player = trimmed_reply:sub(1, 1) == '@'
     local audience = send_to_player and 'user' or 'ai'
     local content = trimmed_reply
@@ -1718,6 +1847,14 @@ function M.submit_sub_bug_reply_and_status(bufnr, id, cb)
       senderName = '像僵尸一样工作组',
     }, function(mres)
       if not mres.ok or type(mres.data) ~= 'table' or not mres.data.ok then
+        if mres.status == 404 then
+          delete_local_bug(id)
+          echo_status_msg(string.format('[majiang bug] 工单 #%d 已被删除，已清理本地文件并返回列表', id), 'MoreMsg')
+          if cb then
+            cb({ ok = true, deleted = true })
+          end
+          return
+        end
         finish_fail(format_http_error(mres))
         return
       end

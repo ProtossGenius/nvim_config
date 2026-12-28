@@ -424,15 +424,45 @@ assert_eq(msg_call.body.audience, 'ai', 'Non-@ reply sends internal AI/admin not
 vim.api.nvim_feedkeys('-', 'x', false)
 assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Pressing - returns to index bug list')
 
--- Open #102, cycle status to `delete`, submit -> deletes local file/buf and returns to index!
+-- Open #102, mark buffer modified with stray draft, cycle status to `delete`, submit -> deletes local file/buf, removes from list, and returns cleanly to index!
 mb.open_bug_buffer(102)
 local sub_102 = vim.api.nvim_get_current_buf()
+local sub_102_lines = vim.api.nvim_buf_get_lines(sub_102, 0, -1, false)
+vim.api.nvim_buf_set_lines(sub_102, #sub_102_lines - 1, #sub_102_lines, false, { 'unsaved draft before delete' })
+assert_eq(vim.bo[sub_102].modified, true, 'Sub-bug #102 is modified before delete')
 local rt = mb._get_runtime()
 rt.state.bugs['102'].dirty_status = 'delete'
 mb.submit_sub_bug_reply_and_status(sub_102, 102)
-assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Delete returns to index bug list')
+assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Delete inside modified detail page returns cleanly to index bug list')
 assert_eq(vim.fn.filereadable(vim.fs.joinpath(tmpdir, 'bugs', 'bug_102.md')), 0, 'Deleted bug file removed from disk')
 assert_true(not vim.api.nvim_buf_is_valid(sub_102), 'Deleted bug buffer removed from nvim')
+local idx_after_del_102 = table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n')
+assert_true(idx_after_del_102:find('#102%[', 1, false) == nil, 'Deleted #102 is no longer shown in index list')
+
+-- Orphan file `bug_999.md` on disk (not in state) is automatically purged and never shown in index list!
+local orphan_fp = vim.fs.joinpath(tmpdir, 'bugs', 'bug_999.md')
+local of = io.open(orphan_fp, 'w')
+of:write('#999[1] 残留孤儿文件\n- [待处理] [浏览器打开] [跳进游戏画面]\n不应展示\n')
+of:close()
+mb.rebuild_index_from_files()
+assert_eq(vim.fn.filereadable(orphan_fp), 0, 'Orphan bug_999.md deleted from disk on index rebuild')
+assert_true(
+  table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n'):find('#999%[', 1, false) == nil,
+  'Orphan #999 never displayed in index list'
+)
+
+-- Open #101 detail page, then simulate #101 being deleted remotely on server -> sync purges local file & returns open detail window back to index list!
+mb.open_bug_buffer(101)
+local sub_101_live = vim.api.nvim_get_current_buf()
+server_bugs[101] = nil
+mb.sync_incremental({ force = true, silent = true })
+assert_eq(vim.api.nvim_get_current_buf(), idx_buf, 'Remotely deleted open bug automatically returns window to index list')
+assert_eq(vim.fn.filereadable(vim.fs.joinpath(tmpdir, 'bugs', 'bug_101.md')), 0, 'Remotely deleted bug #101 removed from local disk')
+assert_true(not vim.api.nvim_buf_is_valid(sub_101_live), 'Remotely deleted bug buffer unloaded')
+assert_true(
+  table.concat(vim.api.nvim_buf_get_lines(idx_buf, 0, -1, false), '\n'):find('#101%[', 1, false) == nil,
+  'Remotely deleted #101 removed from index list'
+)
 
 -- Verify highlights exist (Yellow bg for uncommitted, Red bg for new reply & submit fail)
 local hl_uncom = vim.api.nvim_get_hl(0, { name = 'MajiangBugUncommitted' })

@@ -214,6 +214,49 @@ assert_eq(vim.api.nvim_get_current_buf(), fix_buf, 'Pressing - returns to fix li
 assert_eq(select(1, get_sign_on_bug(201)), '☑', 'Selection on #201 preserved after viewing detail via Enter')
 assert_eq(select(1, get_sign_on_bug(202)), '☑', 'Selection on #202 preserved after viewing detail via Enter')
 
+-- In fix mode: if a selected bug (#203) is deleted from its detail page (or returns 404), it is removed locally, unselected, hidden from list, and returns to fix_buf!
+server_bugs[203] = {
+  id = 203,
+  revision = 1,
+  title = '待删除测试工单',
+  description = '删除后应从本地与列表消失',
+  severity = 'unfriendly_ux',
+  status = 'open',
+  playerDeleted = false,
+  unreadForAdmin = 0,
+  updatedAt = 1000,
+  createdAt = 900,
+  messages = {},
+}
+local prev_http = mb._get_runtime().http_fn
+mb._get_runtime().http_fn = function(method, url_path, body, cb)
+  if url_path:match('^/api/bugs/status') and body and body.bugId == 203 and body.action == 'delete' then
+    server_bugs[203] = nil
+    cb({ ok = true, status = 200, data = { ok = true, deleted = true, rev = 20 } })
+    return
+  end
+  prev_http(method, url_path, body, cb)
+end
+mb.sync_incremental({ force = true, silent = true })
+local _, row203 = get_sign_on_bug(203)
+assert_true(row203 ~= nil, 'Bug #203 synced into fix list')
+vim.api.nvim_win_set_cursor(0, { row203, 0 })
+vim.api.nvim_feedkeys('-', 'x', false)
+assert_eq(select(1, get_sign_on_bug(203)), '☑', 'Bug #203 selected before opening detail')
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+local sub203 = vim.api.nvim_get_current_buf()
+assert_eq(vim.b[sub203].majiang_bug_id, 203, 'Opened #203 detail in fix mode')
+mb._get_runtime().state.bugs['203'].dirty_status = 'delete'
+mb.submit_sub_bug_reply_and_status(sub203, 203)
+assert_eq(vim.api.nvim_get_current_buf(), fix_buf, 'Deleting #203 inside detail page returns straight to fix_buf')
+assert_eq(vim.fn.filereadable(vim.fs.joinpath(tmpdir, 'bugs', 'bug_203.md')), 0, 'bug_203.md deleted from disk')
+assert_eq(mb.count_selected_fix_bugs(), 2, 'Deleted #203 removed from fix selection (only #201 & #202 remain)')
+assert_true(
+  table.concat(vim.api.nvim_buf_get_lines(fix_buf, 0, -1, false), '\n'):find('#203%[', 1, false) == nil,
+  'Deleted #203 removed from fix list'
+)
+mb._get_runtime().http_fn = prev_http
+
 -- ============================================================
 -- 4. Verify Ctrl-P Style Picker Ordering (Analysis & Fix) + `x` Delete Secondary Confirm (`c` cancel, `x` delete)
 -- ============================================================
