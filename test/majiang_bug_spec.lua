@@ -222,7 +222,7 @@ assert_eq(idx_lines[1], '# [按更新时间排序]', 'Top sort bar')
 assert_eq(idx_lines[#idx_lines], '# [按更新时间排序]', 'Bottom sort bar')
 local idx_text = table.concat(idx_lines, '\n')
 assert_true(idx_text:find('#101%[5%] 崩溃测试工单 %[2%*新回复%]') ~= nil, 'Header format with [rev] and [2*新回复]')
-assert_true(idx_text:find('%- %[处理中%] %[浏览器打开%] %[跳进游戏画面%]') ~= nil, 'Status, browser & jump-scene action line')
+assert_true(idx_text:find('%- %[处理中%] %[浏览器打开%] %[查看游戏中表现%]') ~= nil, 'Status, browser & inspect-in-game action line')
 assert_true(idx_text:find('>#标题不能破坏解析', 1, true) ~= nil, 'User leading # escaped to >#')
 assert_true(idx_text:find('#103%[', 1, true) == nil, 'Deleted ticket #103 excluded by default')
 -- UpdatedAt sort: #102 (3000) comes before #101 (2000)
@@ -295,17 +295,17 @@ assert_eq(vim.api.nvim_win_get_cursor(0)[1], row_102, 'Alt+n jumped down from #1
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<M-p>', true, false, true), 'x', false)
 assert_eq(vim.api.nvim_win_get_cursor(0)[1], row_101, 'Alt+p jumped up from #102 header back to #101 header')
 
--- Browser open on [浏览器打开] via <CR> AND jump game scene on [跳进游戏画面] via <CR>
+-- Browser open on [浏览器打开] via <CR> AND inspect in game on [查看游戏中表现] via <CR>
 local col_open = status_101:find('[浏览器打开]', 1, true)
 vim.api.nvim_win_set_cursor(0, { row_101 + 1, col_open })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Enter on [浏览器打开] opens web game ?bugId=101')
 
-local col_jump = status_101:find('[跳进游戏画面]', 1, true)
-assert_true(col_jump ~= nil, 'List status line contains [跳进游戏画面]')
+local col_jump = status_101:find('[查看游戏中表现]', 1, true)
+assert_true(col_jump ~= nil, 'List status line contains [查看游戏中表现]')
 vim.api.nvim_win_set_cursor(0, { row_101 + 1, col_jump })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
-assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101&jumpScene=1', 'Enter on [跳进游戏画面] opens ?bugId=101&jumpScene=1')
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101&jumpScene=1', 'Enter on [查看游戏中表现] opens ?bugId=101&jumpScene=1')
 
 -- Pressing <CR> inside bug #101 range (description line, col 5 = UTF-8 start of '题') opens bug #101 detail directly, and pressing `-` returns to EXACT saved row, col, AND scrolled topline!
 vim.api.nvim_win_set_cursor(0, { row_101 + 2, 5 })
@@ -347,18 +347,18 @@ local sub_buf = vim.api.nvim_get_current_buf()
 assert_eq(vim.b[sub_buf].majiang_bug_kind, 'detail', 'Opened sub-bug detail buffer')
 assert_eq(vim.b[sub_buf].majiang_bug_id, 101, 'Sub-bug buffer id is 101')
 
--- Sub-page [在页面中查看] & [跳进游戏画面] both work via <CR> and <C-]>
+-- Sub-page [在页面中查看] & [查看游戏中表现] both work via <CR> and <C-]>
 local sub_lines = vim.api.nvim_buf_get_lines(sub_buf, 0, -1, false)
 local view_row, view_col, jump_col = nil, nil, nil
 for i, l in ipairs(sub_lines) do
   local c = l:find('[在页面中查看]', 1, true)
   if c then
     view_row, view_col = i, c
-    jump_col = l:find('[跳进游戏画面]', 1, true)
+    jump_col = l:find('[查看游戏中表现]', 1, true)
     break
   end
 end
-assert_true(view_row ~= nil and jump_col ~= nil, 'Sub-page reply status line contains [在页面中查看] and [跳进游戏画面]')
+assert_true(view_row ~= nil and jump_col ~= nil, 'Sub-page reply status line contains [在页面中查看] and [查看游戏中表现]')
 
 -- Strict upper read-only enforcement on Bug detail page: ONLY bottom reply area is editable!
 local upper_snapshot = vim.api.nvim_buf_get_lines(sub_buf, 0, view_row, false)
@@ -391,7 +391,7 @@ vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true),
 assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101', 'Enter on sub-page [在页面中查看] opens ?bugId=101')
 vim.api.nvim_win_set_cursor(0, { view_row, jump_col })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
-assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101&jumpScene=1', 'Enter on sub-page [跳进游戏画面] opens ?bugId=101&jumpScene=1')
+assert_eq(opened_urls[#opened_urls], 'http://localhost:7567/?bugId=101&jumpScene=1', 'Enter on sub-page [查看游戏中表现] opens ?bugId=101&jumpScene=1')
 
 -- Simulate network error on reply submit -> appends red `[网络失败]` right after `### 在下面填写你的回复`
 vim.api.nvim_buf_set_lines(sub_buf, view_row, -1, false, { '@已修复请验收' })
@@ -466,7 +466,7 @@ assert_true(idx_after_del_102:find('#102%[', 1, false) == nil, 'Deleted #102 is 
 -- Orphan file `bug_999.md` on disk (not in state) is automatically purged and never shown in index list!
 local orphan_fp = vim.fs.joinpath(tmpdir, 'bugs', 'bug_999.md')
 local of = io.open(orphan_fp, 'w')
-of:write('#999[1] 残留孤儿文件\n- [待处理] [浏览器打开] [跳进游戏画面]\n不应展示\n')
+of:write('#999[1] 残留孤儿文件\n- [待处理] [浏览器打开] [查看游戏中表现]\n不应展示\n')
 of:close()
 mb.rebuild_index_from_files()
 assert_eq(vim.fn.filereadable(orphan_fp), 0, 'Orphan bug_999.md deleted from disk on index rebuild')

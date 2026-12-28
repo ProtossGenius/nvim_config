@@ -18,7 +18,7 @@ local NS = vim.api.nvim_create_namespace('majiang_bug_hl')
 local REPLY_MARKER = '### 在下面填写你的回复'
 local OPEN_BROWSER_TAG = '[浏览器打开]'
 local VIEW_IN_PAGE_TAG = '[在页面中查看]'
-local JUMP_GAME_SCENE_TAG = '[跳进游戏画面]'
+local JUMP_GAME_SCENE_TAG = '[查看游戏中表现]'
 local AI_ANALYZE_TAG = '[AI分析]'
 local DEFAULT_PAGE_LIMIT = 50
 local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter（或 <leader>+回车）提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
@@ -406,7 +406,7 @@ function M.parse_bug_file_for_list(filepath)
   if not id then
     return nil
   end
-  local status_line = lines[2]
+  local status_line = (lines[2] or ''):gsub('%[跳进游戏画面%]', JUMP_GAME_SCENE_TAG)
   if status_line:find(OPEN_BROWSER_TAG, 1, true) and not status_line:find(JUMP_GAME_SCENE_TAG, 1, true) then
     status_line = status_line .. ' ' .. JUMP_GAME_SCENE_TAG
   end
@@ -625,7 +625,7 @@ function M.apply_buffer_highlights(bufnr)
         vim.api.nvim_buf_set_extmark(bufnr, NS, row0, s - 1, { end_col = e, hl_group = grp, priority = 190 })
       end
       hl_pattern(row0, line, '%[浏览器打开%]', 'MajiangBugAction')
-      hl_pattern(row0, line, '%[跳进游戏画面%]', 'MajiangBugJumpScene')
+      hl_pattern(row0, line, '%[查看游戏中表现%]', 'MajiangBugJumpScene')
     elseif line:sub(1, #REPLY_MARKER) == REPLY_MARKER then
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
         end_col = #REPLY_MARKER,
@@ -647,7 +647,7 @@ function M.apply_buffer_highlights(bufnr)
         vim.api.nvim_buf_set_extmark(bufnr, NS, row0, s - 1, { end_col = e, hl_group = grp, priority = 190 })
       end
       hl_pattern(row0, line, '%[在页面中查看%]', 'MajiangBugAction')
-      hl_pattern(row0, line, '%[跳进游戏画面%]', 'MajiangBugJumpScene')
+      hl_pattern(row0, line, '%[查看游戏中表现%]', 'MajiangBugJumpScene')
     end
   end
 end
@@ -811,7 +811,7 @@ local function open_game_scene_for_bug(id)
   end
   local opener = vim.fn.has('macunix') == 1 and 'open' or 'xdg-open'
   vim.system({ opener, url }, { detach = true })
-  vim.notify('已在浏览器跳进游戏画面：' .. url, vim.log.levels.INFO)
+  vim.notify('已在浏览器打开查看游戏中表现（跳转对应页面）：' .. url, vim.log.levels.INFO)
   return url
 end
 
@@ -2054,7 +2054,7 @@ local function attach_index_buffer(bufnr)
   end
 
   map('n', '<CR>', trigger_index_action, 'Majiang Bug: 触发按钮 / 打开详情（回车）')
-  map('n', '<C-]>', trigger_index_action, 'Majiang Bug: 启动AI分析 / 应用排序 / 浏览器打开 / 跳进游戏画面 / 打开子页面')
+  map('n', '<C-]>', trigger_index_action, 'Majiang Bug: 启动AI分析 / 应用排序 / 浏览器打开 / 查看游戏中表现 / 打开子页面')
 
   local function commit_current()
     local id = bug_id_at_index_cursor(bufnr)
@@ -2097,7 +2097,7 @@ local function attach_sub_bug_buffer(bufnr, id)
   vim.b[bufnr].majiang_bug_kind = 'detail'
   vim.b[bufnr].majiang_bug_id = id
 
-  -- Capture immutable upper prefix (`#BUG_ID...` through `[状态] [在页面中查看] [跳进游戏画面]`)
+  -- Capture immutable upper prefix (`#BUG_ID...` through `[状态] [在页面中查看] [查看游戏中表现]`)
   local init_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
   snapshot_detail_readonly_prefix(bufnr, init_lines)
 
@@ -2113,7 +2113,7 @@ local function attach_sub_bug_buffer(bufnr, id)
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     for i, line in ipairs(lines) do
       if line:sub(1, #REPLY_MARKER) == REPLY_MARKER then
-        return i + 2 -- line after `[状态] [在页面中查看] [跳进游戏画面]`
+        return i + 2 -- line after `[状态] [在页面中查看] [查看游戏中表现]`
       end
     end
     return #lines
@@ -2332,7 +2332,7 @@ local function attach_sub_bug_buffer(bufnr, id)
 
   map('n', '<C-]>', function()
     trigger_detail_button(false)
-  end, 'Majiang Bug: 在网页版游戏中打开该 Bug / 跳进游戏画面')
+  end, 'Majiang Bug: 在网页版游戏中打开该 Bug / 查看游戏中表现')
 
   local function do_submit()
     M.submit_sub_bug_reply_and_status(bufnr, id)
