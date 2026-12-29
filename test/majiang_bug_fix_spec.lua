@@ -171,8 +171,8 @@ vim.api.nvim_feedkeys('a', 'x', false)
 assert_eq(vim.fn.mode(), 'n', 'Pressing a on unified bug pull list cannot enter Insert mode')
 
 local flines = vim.api.nvim_buf_get_lines(fix_buf, 0, -1, false)
-assert_true(flines[1]:find('%[AI分析%]') ~= nil, 'Top bar contains [AI分析]')
-assert_true(flines[#flines]:find('%[AI分析%]') ~= nil, 'Bottom bar contains [AI分析]')
+assert_true(flines[1]:find('%[AI修bug%]') ~= nil, 'Top bar contains [AI修bug]')
+assert_true(flines[#flines]:find('%[AI修bug%]') ~= nil, 'Bottom bar contains [AI修bug]')
 assert_true(flines[2]:find('操作说明：', 1, true) ~= nil, 'Top has operation instructions')
 assert_true(flines[3]:find('状态说明：', 1, true) ~= nil, 'Top has status stage legend')
 assert_true(flines[#flines - 2]:find('操作说明：', 1, true) ~= nil, 'Bottom has operation instructions')
@@ -437,9 +437,9 @@ fix.set_hooks({
   end,
 })
 
--- Move cursor to [AI分析] on row 1 and press <CR> (Enter works on buttons too!) -> opens Analysis Conversation Picker!
+-- Move cursor to [AI修bug] on row 1 and press <CR> (Enter works on buttons too!) -> opens Analysis Conversation Picker!
 local top_line = vim.api.nvim_buf_get_lines(fix_buf, 0, 1, false)[1]
-local ai_col = top_line:find('[AI分析]', 1, true)
+local ai_col = top_line:find('[AI修bug]', 1, true)
 vim.api.nvim_win_set_cursor(0, { 1, ai_col })
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
 
@@ -769,5 +769,313 @@ fix.release_lock()
 assert_eq(vim.fn.filereadable(tmplock), 0, 'Lock file cleanly removed on release_lock')
 pcall(os.remove, tmpexit)
 mb.stop_timers()
+
+-- ============================================================
+-- 8. Verify `majiang bug fix` Automatic Mode By Submission Page:
+--    8a. Default (`verify_after_plan = false`): Zero user confirmation, pulls by submission page, fixes page-by-page & auto-exits!
+--    8b. `--verify` (`verify_after_plan = true`): Shows Bug List Page w/ ALL bugs after each PLAN, jumps to game screen (`?bugId=<id>&jumpScene=1`) & in-game list (`?bugCenter=1`), supports `n` follow-up refine & `y` continue -> auto-exit!
+-- ============================================================
+local auto_tmpdir = vim.fn.tempname() .. '_majiang_auto_fix_spec'
+local auto_lock = vim.fn.tempname() .. '_auto_fix.lock.json'
+local auto_exit = vim.fn.tempname() .. '_auto_fix_exit.json'
+vim.fn.mkdir(auto_tmpdir, 'p')
+
+local auto_bugs = {
+  [301] = {
+    id = 301,
+    revision = 1,
+    title = '仓库穿戴卡住',
+    description = '仓库界面点击穿戴无反应',
+    severity = 'block_progress',
+    status = 'open',
+    gameMode = 'hub',
+    stage = 0,
+    submitPage = 'dungeon_hub_stash',
+    submitPageLabel = '将门遗迹·仓库备战',
+    deviceInfo = { bugScene = { mode = 'hub', subPage = 'stash', screenId = 'dungeon_hub_stash' } },
+    playerDeleted = false,
+    unreadForAdmin = 1,
+    updatedAt = 5000,
+    createdAt = 1000,
+    messages = {
+      { id = 31, senderName = '玩家甲', senderRole = 'player', audience = 'user', content = '仓库必现', createdAt = 2000 },
+    },
+  },
+  [302] = {
+    id = 302,
+    revision = 1,
+    title = '第3层怪物卡墙',
+    description = '局内第3层右上角卡墙',
+    severity = 'unfriendly_ux',
+    status = 'waiting_fix',
+    gameMode = 'dungeon',
+    stage = 3,
+    submitPage = 'dungeon_play',
+    submitPageLabel = '将门遗迹·局内探索',
+    deviceInfo = { bugScene = { mode = 'dungeon', stage = 3, screenId = 'dungeon_play' } },
+    playerDeleted = false,
+    unreadForAdmin = 0,
+    updatedAt = 6000,
+    createdAt = 1100,
+    messages = {},
+  },
+  [303] = {
+    id = 303,
+    revision = 2,
+    title = '已验收历史工单（验证列表页应同时展示全部Bug）',
+    description = '主界面历史记录',
+    severity = 'unfriendly_ux',
+    status = 'verified',
+    gameMode = 'menu',
+    stage = 0,
+    submitPage = 'menu',
+    submitPageLabel = '主界面',
+    playerDeleted = false,
+    unreadForAdmin = 0,
+    updatedAt = 1500,
+    createdAt = 800,
+    messages = {},
+  },
+}
+
+local function make_auto_summary(b)
+  local last_msg_id = 0
+  for _, m in ipairs(b.messages or {}) do
+    if m.id > last_msg_id then
+      last_msg_id = m.id
+    end
+  end
+  return {
+    id = b.id,
+    revision = b.revision,
+    lastMessageId = last_msg_id,
+    messageCount = #(b.messages or {}),
+    title = b.title,
+    description = b.description,
+    severity = b.severity,
+    status = b.status,
+    gameMode = b.gameMode,
+    stage = b.stage,
+    submitPage = b.submitPage,
+    submitPageLabel = b.submitPageLabel,
+    deviceInfo = b.deviceInfo,
+    playerDeleted = b.playerDeleted,
+    unreadForAdmin = b.unreadForAdmin,
+    updatedAt = b.updatedAt,
+    createdAt = b.createdAt,
+  }
+end
+
+local auto_http_calls = {}
+local function auto_mock_http(method, url_path, body, cb)
+  table.insert(auto_http_calls, { method = method, path = url_path, body = vim.deepcopy(body) })
+  if url_path:match('^/api/bugs/list') then
+    local out = {}
+    for _, sb in pairs(auto_bugs) do
+      table.insert(out, make_auto_summary(sb))
+    end
+    cb({ ok = true, status = 200, data = { ok = true, bugs = out, deletedIds = {}, rev = 20 } })
+    return
+  end
+  if url_path:match('^/api/bugs/batch%-detail') then
+    local items = {}
+    for _, id in ipairs((body and body.ids) or {}) do
+      local sb = auto_bugs[id]
+      if sb then
+        table.insert(items, { bug = make_auto_summary(sb), messages = vim.deepcopy(sb.messages) })
+      end
+    end
+    cb({ ok = true, status = 200, data = { ok = true, items = items } })
+    return
+  end
+  if url_path:match('^/api/bugs/pages') then
+    local pages = {}
+    if auto_bugs[301].status == 'open' or auto_bugs[301].status == 'waiting_fix' or auto_bugs[301].status == 'in_progress' then
+      table.insert(pages, {
+        submitPage = 'dungeon_hub_stash',
+        submitPageLabel = '将门遗迹·仓库备战',
+        count = 1,
+        bugIds = { 301 },
+        latestUpdatedAt = 5000,
+      })
+    end
+    if auto_bugs[302].status == 'open' or auto_bugs[302].status == 'waiting_fix' or auto_bugs[302].status == 'in_progress' then
+      table.insert(pages, {
+        submitPage = 'dungeon_play',
+        submitPageLabel = '将门遗迹·局内探索',
+        count = 1,
+        bugIds = { 302 },
+        latestUpdatedAt = 6000,
+      })
+    end
+    cb({ ok = true, status = 200, data = { ok = true, rev = 20, totalBugs = #pages, pages = pages } })
+    return
+  end
+  if url_path:match('^/api/bugs/by%-page') then
+    local pg = body and body.submitPage
+    local items = {}
+    for _, sb in pairs(auto_bugs) do
+      if sb.submitPage == pg and (sb.status == 'open' or sb.status == 'waiting_fix' or sb.status == 'in_progress') then
+        table.insert(items, { bug = make_auto_summary(sb), messages = vim.deepcopy(sb.messages) })
+      end
+    end
+    table.sort(items, function(a, b) return a.bug.id < b.bug.id end)
+    cb({ ok = true, status = 200, data = { ok = true, rev = 20, totalBugs = #items, items = items } })
+    return
+  end
+  if url_path:match('^/api/bugs/batch%-status') then
+    local updated = {}
+    for _, id in ipairs((body and body.ids) or {}) do
+      if auto_bugs[id] then
+        auto_bugs[id].status = body.action
+        auto_bugs[id].revision = (auto_bugs[id].revision or 1) + 1
+        table.insert(updated, id)
+      end
+    end
+    cb({ ok = true, status = 200, data = { ok = true, action = body.action, updatedIds = updated, failedIds = {}, rev = 30 } })
+    return
+  end
+  cb({ ok = false, status = 404, data = nil })
+end
+
+-- 8a. Default Automatic Mode (`verify_after_plan = false`): ZERO user confirmation, fixes page 1 -> page 2 -> auto-quits!
+local auto_term_runs = {}
+local auto_quit_count = 0
+fix.set_hooks({
+  get_prompt_fn = function(_, name)
+    return '【AUTO_PROMPT:' .. tostring(name) .. '】'
+  end,
+  quit_fn = function()
+    auto_quit_count = auto_quit_count + 1
+  end,
+  run_term_fn = function(cmd_list, title, on_done)
+    table.insert(auto_term_runs, { title = title, cmd = cmd_list })
+    if title:find('调研分析', 1, true) then
+      if title:find('仓库备战', 1, true) then
+        write_out_json(cmd_list, {
+          ok = true,
+          conversationId = 'conv-auto-stash',
+          status = 'SUCCESS',
+          response = '# PLAN 1 修复仓库穿戴卡住\n## 原因\n事件未解绑\n## 修改计划\n1. 修复穿戴\n## 验收\n穿戴正常\n## 回复\n### BUGID 301\n已修复仓库穿戴！',
+        })
+      else
+        write_out_json(cmd_list, {
+          ok = true,
+          conversationId = 'conv-auto-play',
+          status = 'SUCCESS',
+          response = '# PLAN 1 修复第3层卡墙\n## 原因\n碰撞盒偏大\n## 修改计划\n1. 修正碰撞\n## 验收\n走位顺畅\n## 回复\n### BUGID 302\n已修复第3层卡墙！',
+        })
+      end
+    else
+      local cid = extract_flag(cmd_list, '--conversation') or 'conv-auto-fix'
+      write_out_json(cmd_list, { ok = true, conversationId = cid, status = 'SUCCESS', response = '已完成自动修复与双端编译提交！' })
+    end
+    on_done(true, 0)
+  end,
+})
+
+mb.open_auto_fix({
+  dir = auto_tmpdir,
+  lock_path = auto_lock,
+  exit_info_file = auto_exit,
+  verify_after_plan = false,
+  web_base = 'http://localhost:7567',
+  repo_root = '/Users/suremoon/workspace/majiang',
+  http_fn = auto_mock_http,
+})
+
+assert_eq(auto_quit_count, 1, '8a: Default auto_fix automatically exits immediately after fixing all pages without user input')
+assert_eq(#auto_term_runs, 4, '8a: Ran exactly 4 agy tasks (Page1 analysis + Page1 PLAN1 + Page2 analysis + Page2 PLAN1, zero snapshots)')
+assert_eq(auto_bugs[301].status, 'pending_verify', '8a: Page 1 bug #301 transitioned to pending_verify')
+assert_eq(auto_bugs[302].status, 'pending_verify', '8a: Page 2 bug #302 transitioned to pending_verify')
+local auto_ef = io.open(auto_exit, 'r')
+local auto_exit_json = vim.json.decode(auto_ef:read('*a'))
+auto_ef:close()
+assert_eq(auto_exit_json.mode, 'auto_fix', '8a: exit_info records mode=auto_fix')
+assert_eq(auto_exit_json.completed, true, '8a: exit_info records completed=true')
+assert_eq(auto_exit_json.totalPages, 2, '8a: exit_info records totalPages=2')
+assert_eq(auto_exit_json.completedPages, 2, '8a: exit_info records completedPages=2')
+assert_eq(auto_exit_json.completedPlans, 2, '8a: exit_info records completedPlans=2')
+assert_eq(#auto_exit_json.pageSessions, 2, '8a: exit_info records 2 pageSessions')
+
+-- 8b. `--verify` Mode (`verify_after_plan = true`): After each PLAN, opens Bug List Page with ALL bugs (#301, #302, #303),
+--     supports jumping to corresponding game screen (`[查看游戏中表现]`), opening in-game bug list (`[打开游戏内Bug列表]`),
+--     `n` follow-up refinement, and `y` continuing until final PLAN -> auto-exit!
+auto_bugs[301].status = 'open'
+auto_bugs[302].status = 'waiting_fix'
+auto_term_runs = {}
+auto_quit_count = 0
+local verify_opened_urls = {}
+pcall(os.remove, auto_exit)
+
+mb.open_auto_fix({
+  dir = auto_tmpdir,
+  lock_path = auto_lock,
+  exit_info_file = auto_exit,
+  verify_after_plan = true,
+  web_base = 'http://localhost:7567',
+  repo_root = '/Users/suremoon/workspace/majiang',
+  http_fn = auto_mock_http,
+  open_url_fn = function(u)
+    table.insert(verify_opened_urls, u)
+  end,
+})
+
+-- Must NOT have quit yet! Must be paused on Verification Bug List Page after Page 1 PLAN 1!
+assert_eq(auto_quit_count, 0, '8b: --verify pauses after Page 1 PLAN 1 instead of auto-exiting immediately')
+local vbuf1 = vim.api.nvim_get_current_buf()
+assert_eq(vim.b[vbuf1].majiang_bug_kind, 'index', '8b: --verify opens the Bug List Page buffer')
+local vlines1 = vim.api.nvim_buf_get_lines(vbuf1, 0, -1, false)
+local vtext1 = table.concat(vlines1, '\n')
+assert_true(vlines1[1]:find('%[验证通过·继续下一项%]') ~= nil, '8b: Verification Bug List top bar shows [验证通过·继续下一项]')
+assert_true(vlines1[1]:find('%[有问题·继续改进%]') ~= nil, '8b: Verification Bug List top bar shows [有问题·继续改进]')
+assert_true(vlines1[1]:find('%[打开游戏内Bug列表%]') ~= nil, '8b: Verification Bug List top bar shows [打开游戏内Bug列表]')
+-- ALL bugs (#301, #302, #303) MUST be present in the Verification Bug List Page!
+assert_true(vtext1:find('#301%[', 1, false) ~= nil and vtext1:find('#302%[', 1, false) ~= nil and vtext1:find('#303%[', 1, false) ~= nil, '8b: Verification Bug List Page contains ALL bugs (#301, #302, #303)')
+
+-- Test jumping directly to #301's corresponding game screen via <CR> on [查看游戏中表现]!
+local r301_status = nil
+for i, l in ipairs(vlines1) do
+  if l:match('^#301%[') then
+    r301_status = i + 1
+    break
+  end
+end
+assert_true(r301_status ~= nil, '8b: Found #301 status row in Verification Bug List Page')
+local jump301_col = vlines1[r301_status]:find('[查看游戏中表现]', 1, true)
+vim.api.nvim_win_set_cursor(0, { r301_status, jump301_col })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(verify_opened_urls[#verify_opened_urls], 'http://localhost:7567/?bugId=301&jumpScene=1', '8b: Clicking [查看游戏中表现] on Verification Bug List jumps straight to corresponding game screen')
+
+-- Test clicking [打开游戏内Bug列表] on row 1 -> opens http://localhost:7567/?bugCenter=1
+local ingame_col = vlines1[1]:find('[打开游戏内Bug列表]', 1, true)
+vim.api.nvim_win_set_cursor(0, { 1, ingame_col })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(verify_opened_urls[#verify_opened_urls], 'http://localhost:7567/?bugCenter=1', '8b: Clicking [打开游戏内Bug列表] opens ?bugCenter=1')
+
+-- Test pressing `n` to refine Page 1 PLAN 1 -> writes follow-up under ### 继续改进 -> <C-CR> runs follow-up & returns to Verification Bug List Page!
+vim.api.nvim_feedkeys('n', 'x', false)
+local refine_buf = vim.api.nvim_get_current_buf()
+local ref_lines = vim.api.nvim_buf_get_lines(refine_buf, 0, -1, false)
+assert_true(table.concat(ref_lines, '\n'):find('### 继续改进', 1, true) ~= nil, '8b: Pressing n opens plan output with ### 继续改进')
+vim.api.nvim_buf_set_lines(refine_buf, #ref_lines, #ref_lines, false, { '穿戴后请同步刷新战力角标' })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+assert_true(auto_term_runs[#auto_term_runs].title:find('验证重修', 1, true) ~= nil, '8b: Submitting refine text runs follow-up agy fix')
+assert_eq(extract_flag(auto_term_runs[#auto_term_runs].cmd, '--conversation'), 'conv-auto-stash', '8b: Follow-up reuses Page 1 conversation ID')
+assert_eq(vim.b[vim.api.nvim_get_current_buf()].majiang_bug_kind, 'index', '8b: After follow-up fix completes, returns right back to Verification Bug List Page')
+
+-- Press `y` on Page 1 PLAN 1 Verification Bug List -> advances automatically to Page 2 (`dungeon_play`), runs analysis + PLAN 1, and pauses on Page 2 Verification Bug List!
+vim.api.nvim_feedkeys('y', 'x', false)
+assert_eq(auto_quit_count, 0, '8b: After Page 1 verified, runs Page 2 and pauses for Page 2 PLAN 1 verification')
+local vtext2 = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+assert_true(vtext2:find('提交页 2/2「将门遗迹·局内探索」', 1, true) ~= nil, '8b: Progress bar now shows Submission Page 2/2')
+
+-- Press `y` on final PLAN -> all pages complete -> automatically quits Neovim!
+vim.api.nvim_feedkeys('y', 'x', false)
+assert_eq(auto_quit_count, 1, '8b: Pressing y on final PLAN verification automatically exits Neovim!')
+
+pcall(os.remove, auto_exit)
+pcall(os.remove, auto_lock)
+vim.fn.delete(auto_tmpdir, 'rf')
 vim.fn.delete(tmpdir, 'rf')
 print('majiang_bug_fix_spec: ALL CHECKS PASSED!')

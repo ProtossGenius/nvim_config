@@ -43,6 +43,14 @@ local fix_state = {
   current_plan_output_file = nil,
   active_term_ctx = nil,
   vim_leave_registered = false,
+  auto_mode = false,
+  verify_after_plan = false,
+  filter_page = '',
+  auto_pages = {},
+  auto_page_idx = 0,
+  auto_page_sessions = {},
+  auto_completed_plans = 0,
+  auto_fixed_ids = {},
   hooks = {}, -- injectable hooks for deterministic headless Neovim specs
 }
 
@@ -170,6 +178,33 @@ function M.write_exit_info(extra)
   local ana_id = (fix_state.analysis_conv_id and fix_state.analysis_conv_id ~= '<new>') and fix_state.analysis_conv_id or ''
   local fix_id = (fix_state.fix_conv_id and fix_state.fix_conv_id ~= '<new>') and fix_state.fix_conv_id or ''
   local completed = extra.completed ~= nil and extra.completed or fix_state.all_done
+  if fix_state.auto_mode then
+    local total_pages = extra.totalPages ~= nil and extra.totalPages or #(fix_state.auto_pages or {})
+    local completed_pages = extra.completedPages ~= nil and extra.completedPages or math.max(0, (fix_state.auto_page_idx or 1) - 1)
+    if completed then
+      completed_pages = total_pages
+    end
+    local payload = {
+      mode = 'auto_fix',
+      completed = (completed == true),
+      verifyAfterPlan = (fix_state.verify_after_plan == true),
+      repoRoot = fix_state.repo_root or detect_repo_root({}),
+      totalPages = total_pages,
+      completedPages = completed_pages,
+      selectedIds = fix_state.auto_fixed_ids or {},
+      completedPlans = extra.completedPlans ~= nil and extra.completedPlans or (fix_state.auto_completed_plans or 0),
+      totalPlans = extra.totalPlans ~= nil and extra.totalPlans or (fix_state.auto_completed_plans or 0),
+      analysisConvId = ana_id,
+      fixConvId = fix_id,
+      pageSessions = fix_state.auto_page_sessions or {},
+      updatedAt = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+    }
+    local ok, encoded = pcall(vim.json.encode, payload)
+    if ok and encoded then
+      write_file(target, encoded .. '\n')
+    end
+    return
+  end
   if not completed and ana_id == '' and fix_id == '' then
     return
   end
@@ -2771,17 +2806,18 @@ open_analysis_prompt_editor = function(mb, prompt_file, chosen_conv, ro_end_row,
   end)
 end
 
---- Entry point called when user presses `<CR>` / `<C-]>` on `[AI分析]` in `bug pull` list buffer!
+--- Entry point called when user presses `<CR>` / `<C-]>` on `[AI修bug]` in `bug pull` list buffer!
 function M.start_ai_analysis_flow(mb, selected_ids, opts)
   opts = opts or {}
   local rt = mb._get_runtime()
   if not selected_ids or #selected_ids == 0 then
-    vim.notify('[majiang bug pull] 请先在 Bug 范围内按 - 或 = 至少勾选 1 个 Bug，再启动 [AI分析]！', vim.log.levels.WARN)
+    vim.notify('[majiang bug pull] 请先在 Bug 范围内按 - 或 = 至少勾选 1 个 Bug，再启动 [AI修bug]！', vim.log.levels.WARN)
     return false
   end
   if type(mb.save_index_view) == 'function' then
     mb.save_index_view()
   end
+  fix_state.auto_mode = false
   fix_state.repo_root = detect_repo_root(opts)
   fix_state.all_done = false
   fix_state.fix_conv_id = nil
@@ -2821,6 +2857,724 @@ end
 
 function M.set_hooks(hooks)
   fix_state.hooks = hooks or {}
+end
+
+-- ==========================
+-- Automatic Batch Fix By Player Submission Page (`majiang bug fix [--verify]`)
+-- ==========================
+local SUBMIT_PAGE_LABELS = {
+  menu = '主界面',
+  settings = '设置页',
+  bgm = '背景音乐库',
+  hu_guide = '将大全/图鉴',
+  leaderboard = '排行榜',
+  my_items = '我的道具/助力',
+  replays = '战绩录像',
+  replays__import_modal = '导入录像弹窗',
+  battle_play = '塔防战斗页',
+  dungeon_hub_home = '将门遗迹·大本营',
+  dungeon_hub_stages = '将门遗迹·选关',
+  dungeon_hub_stash = '将门遗迹·仓库备战',
+  dungeon_hub_cultivate = '将门遗迹·熔炼修炼',
+  dungeon_hub_stone = '将门遗迹·灵石合成',
+  dungeon_hub_shop = '将门遗迹·钻石商店',
+  dungeon_coop_lobby = '将门遗迹·多人联机',
+  stage0_tutorial = '遗迹新手第0关',
+  stage0_pc_guide = '遗迹电脑键鼠说明',
+  dungeon_play = '将门遗迹·局内探索',
+  dungeon_backpack = '将门遗迹·局内背包',
+  dungeon_pause = '将门遗迹·暂停页',
+  dungeon_death_modal = '将门遗迹·阵亡弹窗',
+}
+
+local CANONICAL_PAGE_ORDER = {
+  'menu',
+  'settings',
+  'bgm',
+  'hu_guide',
+  'leaderboard',
+  'my_items',
+  'replays',
+  'replays__import_modal',
+  'battle_play',
+  'dungeon_hub_home',
+  'dungeon_hub_stages',
+  'dungeon_hub_stash',
+  'dungeon_hub_cultivate',
+  'dungeon_hub_stone',
+  'dungeon_hub_shop',
+  'dungeon_coop_lobby',
+  'stage0_tutorial',
+  'stage0_pc_guide',
+  'dungeon_play',
+  'dungeon_backpack',
+  'dungeon_pause',
+  'dungeon_death_modal',
+}
+
+local CANONICAL_PAGE_RANK = {}
+for idx, pid in ipairs(CANONICAL_PAGE_ORDER) do
+  CANONICAL_PAGE_RANK[pid] = idx
+end
+
+local function normalize_submit_screen_id(raw)
+  local s = vim.trim(tostring(raw or '')):lower()
+  if s == '' then
+    return nil
+  end
+  if s == 'encyclopedia' or s == 'hu_guide' then
+    return 'hu_guide'
+  end
+  if s == 'dungeon_play__pause_modal' or s == 'dungeon_pause' then
+    return 'dungeon_pause'
+  end
+  if s == 'dungeon_play__minimap_expanded' or s == 'dungeon_play' then
+    return 'dungeon_play'
+  end
+  if s == 'dungeon_backpack__equip_compare' or s == 'dungeon_backpack' then
+    return 'dungeon_backpack'
+  end
+  if s == 'dungeon_death_modal' or s == 'stage0_pc_guide' or s == 'replays__import_modal' then
+    return s
+  end
+  if
+    s == 'stage0_tutorial'
+    or s == 'stage0_deploy_general'
+    or s == 'stage0_wave1_pattern1'
+    or s == 'stage0_cast_talisman'
+    or s == 'stage0_guide_charge'
+    or s == 'stage0_final_pattern'
+  then
+    return 'stage0_tutorial'
+  end
+  if s == 'stash' or s == 'warehouse' or s == 'equip' or s:find('^dungeon_hub_stash') then
+    return 'dungeon_hub_stash'
+  end
+  if s == 'cultivate' or s:find('^dungeon_hub_cultivate') then
+    return 'dungeon_hub_cultivate'
+  end
+  if s == 'stone' or s:find('^dungeon_hub_stone') then
+    return 'dungeon_hub_stone'
+  end
+  if s == 'shop' or s:find('^dungeon_hub_shop') then
+    return 'dungeon_hub_shop'
+  end
+  if s == 'stages' or s:find('^dungeon_hub_stages') then
+    return 'dungeon_hub_stages'
+  end
+  if s == 'home' or s:find('^dungeon_hub_home') then
+    return 'dungeon_hub_home'
+  end
+  if s == 'dungeon_coop_lobby' or s == 'coop' or s == 'coop_lobby' then
+    return 'dungeon_coop_lobby'
+  end
+  if SUBMIT_PAGE_LABELS[s] then
+    return s
+  end
+  return nil
+end
+
+function M.resolve_bug_submit_page(meta)
+  if not meta then
+    return 'menu', SUBMIT_PAGE_LABELS.menu
+  end
+  local existing = normalize_submit_screen_id(meta.submit_page or meta.submitPage)
+  if existing then
+    return existing, SUBMIT_PAGE_LABELS[existing] or existing
+  end
+  local raw_stage = math.max(0, math.floor(tonumber(meta.stage) or 0))
+  local mode = vim.trim(tostring(meta.game_mode or meta.gameMode or '')):lower()
+  local txt = tostring(meta.title or '') .. '\n' .. tostring(meta.description or '')
+  local di = meta.device_info or meta.deviceInfo
+  if type(di) == 'table' and type(di.bugScene) == 'table' then
+    local bs = di.bugScene
+    local norm = normalize_submit_screen_id(bs.screenId)
+    if norm then
+      return norm, SUBMIT_PAGE_LABELS[norm] or norm
+    end
+    local bs_mode = vim.trim(tostring(bs.mode or mode)):lower()
+    local bs_sub = vim.trim(tostring(bs.subPage or '')):lower()
+    local bs_phase = vim.trim(tostring(bs.dungeonPhase or '')):lower()
+    local bs_stage = tonumber(bs.stage) ~= nil and math.max(0, math.floor(tonumber(bs.stage))) or raw_stage
+    if bs_mode == 'hub' then
+      local p = normalize_submit_screen_id(bs_sub) or 'dungeon_hub_home'
+      return p, SUBMIT_PAGE_LABELS[p] or p
+    elseif bs_mode == 'dungeon' then
+      if bs_phase == 'backpack' or bs_sub == 'backpack' then
+        return 'dungeon_backpack', SUBMIT_PAGE_LABELS.dungeon_backpack
+      elseif bs_phase == 'defeat' or bs_sub == 'defeat' then
+        return 'dungeon_death_modal', SUBMIT_PAGE_LABELS.dungeon_death_modal
+      elseif bs_sub == 'pause' then
+        return 'dungeon_pause', SUBMIT_PAGE_LABELS.dungeon_pause
+      elseif bs_stage == 0 then
+        local p = bs_sub == 'stage0_pc_guide' and 'stage0_pc_guide' or 'stage0_tutorial'
+        return p, SUBMIT_PAGE_LABELS[p]
+      end
+      return 'dungeon_play', SUBMIT_PAGE_LABELS.dungeon_play
+    elseif bs_mode == 'battle' or bs_mode == 'jiangmen' or bs_mode == 'speed' or bs_mode == 'campaign' then
+      return 'battle_play', SUBMIT_PAGE_LABELS.battle_play
+    else
+      local p = normalize_submit_screen_id(bs_sub) or 'menu'
+      return p, SUBMIT_PAGE_LABELS[p] or p
+    end
+  end
+  for cand in txt:gmatch('%(([a-zA-Z0-9_]+)%)') do
+    local norm = normalize_submit_screen_id(cand)
+    if norm then
+      return norm, SUBMIT_PAGE_LABELS[norm] or norm
+    end
+  end
+  local function infer_hub(t)
+    if t:find('多人联机', 1, true) or t:find('联机房间', 1, true) then return 'dungeon_coop_lobby' end
+    if t:find('熔炼', 1, true) or t:find('修炼', 1, true) or t:find('淬炼', 1, true) or t:find('神符', 1, true) then return 'dungeon_hub_cultivate' end
+    if t:find('仓库', 1, true) or t:find('备战', 1, true) or t:find('穿戴', 1, true) or t:find('一键分解', 1, true) then return 'dungeon_hub_stash' end
+    if t:find('灵石合成', 1, true) or t:find('合石', 1, true) then return 'dungeon_hub_stone' end
+    if t:find('钻石商店', 1, true) or t:find('商城', 1, true) then return 'dungeon_hub_shop' end
+    if t:find('选关', 1, true) or t:find('关卡选择', 1, true) then return 'dungeon_hub_stages' end
+    if t:find('大本营', 1, true) then return 'dungeon_hub_home' end
+    return nil
+  end
+  local function infer_menu(t)
+    if t:find('导入录像', 1, true) or t:find('粘贴录像码', 1, true) then return 'replays__import_modal' end
+    if t:find('我的道具', 1, true) or t:find('助力', 1, true) or t:find('邀请好友', 1, true) or t:find('双倍卡', 1, true) then return 'my_items' end
+    if t:find('排行榜', 1, true) or t:find('榜单', 1, true) then return 'leaderboard' end
+    if t:find('背景音乐', 1, true) or t:lower():find('bgm', 1, true) or t:find('音乐库', 1, true) then return 'bgm' end
+    if t:find('设置', 1, true) or t:find('画质', 1, true) or t:find('音量', 1, true) or t:find('语言', 1, true) then return 'settings' end
+    if t:find('将大全', 1, true) or t:find('图鉴', 1, true) then return 'hu_guide' end
+    if t:find('战绩录像', 1, true) or t:find('录像回放', 1, true) then return 'replays' end
+    return nil
+  end
+  if mode == 'dungeon' then
+    if raw_stage == 0 and not (meta.has_replay or meta.hasReplay) then
+      local hg = infer_hub(txt)
+      if hg then return hg, SUBMIT_PAGE_LABELS[hg] end
+    end
+    if txt:find('遗迹背包', 1, true) or txt:find('局内背包', 1, true) then return 'dungeon_backpack', SUBMIT_PAGE_LABELS.dungeon_backpack end
+    if txt:find('阵亡弹窗', 1, true) or txt:find('看视频复活', 1, true) then return 'dungeon_death_modal', SUBMIT_PAGE_LABELS.dungeon_death_modal end
+    if raw_stage == 0 then
+      local p = (txt:find('键鼠说明', 1, true) or txt:find('电脑端操作', 1, true)) and 'stage0_pc_guide' or 'stage0_tutorial'
+      return p, SUBMIT_PAGE_LABELS[p]
+    end
+    return 'dungeon_play', SUBMIT_PAGE_LABELS.dungeon_play
+  elseif mode == 'hub' then
+    local hg = infer_hub(txt) or 'dungeon_hub_home'
+    return hg, SUBMIT_PAGE_LABELS[hg]
+  elseif mode == 'battle' or mode == 'jiangmen' or mode == 'speed' or mode == 'campaign' then
+    return 'battle_play', SUBMIT_PAGE_LABELS.battle_play
+  end
+  local mg = infer_menu(txt) or infer_hub(txt) or 'menu'
+  return mg, SUBMIT_PAGE_LABELS[mg] or mg
+end
+
+function M.is_local_bug_actionable(meta)
+  if not meta or meta.player_deleted then
+    return false
+  end
+  local sev = tostring(meta.severity or 'unfriendly_ux')
+  if sev == 'misoperation' then
+    return false
+  end
+  local status = tostring(meta.server_status or meta.status or 'open')
+  if status == 'pending_confirm' or status == 'closed' or status == 'deleted' then
+    return false
+  end
+  local msgs = type(meta.messages) == 'table' and meta.messages or {}
+  local is_ai_bot = vim.trim(tostring(meta.player_nickname or '')) == 'AI平衡测试'
+  if is_ai_bot then
+    local has_human = false
+    for _, m in ipairs(msgs) do
+      local sname = vim.trim(tostring(m.senderName or ''))
+      if tostring(m.senderRole or '') ~= 'system' and sname ~= '像僵尸一样工作组' and sname ~= 'AI平衡测试' then
+        has_human = true
+        break
+      end
+    end
+    if not has_human then
+      return false
+    end
+  end
+  if status == 'open' or status == 'waiting_fix' or status == 'in_progress' then
+    return true
+  end
+  local min_id, max_team_id, max_human_id = 0, 0, 0
+  for _, m in ipairs(msgs) do
+    local mid = tonumber(m.id) or 0
+    if mid > 0 then
+      if min_id == 0 or mid < min_id then
+        min_id = mid
+      end
+      local sname = vim.trim(tostring(m.senderName or ''))
+      if sname == '像僵尸一样工作组' then
+        if mid > max_team_id then max_team_id = mid end
+      elseif tostring(m.senderRole or '') ~= 'system' and sname ~= 'AI平衡测试' then
+        if mid > max_human_id then max_human_id = mid end
+      end
+    end
+  end
+  local baseline = math.max(max_team_id, min_id)
+  return max_human_id > baseline
+end
+
+local function compute_fallback_pages_from_state(st, filter_page)
+  local filter_set = nil
+  local ftrim = vim.trim(tostring(filter_page or ''))
+  if ftrim ~= '' and ftrim:lower() ~= 'all' then
+    filter_set = {}
+    for tok in ftrim:gmatch('[^,]+') do
+      local norm = normalize_submit_screen_id(tok) or vim.trim(tok):lower()
+      if norm ~= '' then
+        filter_set[norm] = true
+      end
+    end
+  end
+  local groups = {}
+  for _, meta in pairs((st and st.bugs) or {}) do
+    if M.is_local_bug_actionable(meta) then
+      local pg, lbl = M.resolve_bug_submit_page(meta)
+      if not filter_set or filter_set[pg] then
+        local g = groups[pg]
+        if not g then
+          g = {
+            submitPage = pg,
+            submitPageLabel = lbl,
+            count = 0,
+            bugIds = {},
+            latestUpdatedAt = 0,
+          }
+          groups[pg] = g
+        end
+        g.count = g.count + 1
+        table.insert(g.bugIds, tonumber(meta.id))
+        local u = tonumber(meta.updated_at) or 0
+        if u > g.latestUpdatedAt then
+          g.latestUpdatedAt = u
+        end
+      end
+    end
+  end
+  local out = {}
+  for _, g in pairs(groups) do
+    table.sort(g.bugIds)
+    table.insert(out, g)
+  end
+  table.sort(out, function(a, b)
+    local ra = CANONICAL_PAGE_RANK[a.submitPage] or 999
+    local rb = CANONICAL_PAGE_RANK[b.submitPage] or 999
+    if ra ~= rb then
+      return ra < rb
+    end
+    if a.latestUpdatedAt ~= b.latestUpdatedAt then
+      return a.latestUpdatedAt > b.latestUpdatedAt
+    end
+    return a.submitPage < b.submitPage
+  end)
+  return out
+end
+
+local function build_auto_page_analysis_prompt(mb, page_info, selected_ids)
+  local base_content, ro_end = build_selected_bugs_summary(mb, selected_ids)
+  local header = string.format(
+    '> 📄 自动按提交页面修复模式 · 当前玩家提交页面：**%s** (`%s`)\n\n',
+    tostring(page_info.submitPageLabel or page_info.submitPage or '未知页面'),
+    tostring(page_info.submitPage or '')
+  )
+  return header .. base_content, (ro_end or 1) + 2
+end
+
+local function quit_auto_fix_nvim()
+  M.release_lock()
+  if fix_state.hooks and type(fix_state.hooks.quit_fn) == 'function' then
+    fix_state.hooks.quit_fn()
+    return
+  end
+  vim.schedule(function()
+    pcall(vim.cmd, 'qa!')
+  end)
+end
+
+function M.start_auto_fix_by_page_flow(mb, opts)
+  opts = opts or {}
+  local rt = mb._get_runtime()
+  fix_state.repo_root = detect_repo_root(opts)
+  fix_state.auto_mode = true
+  fix_state.all_done = false
+  fix_state.verify_after_plan = (opts.verify_after_plan == true or opts.verify == true)
+  fix_state.filter_page = tostring(opts.filter_page or opts.page or '')
+  fix_state.auto_pages = {}
+  fix_state.auto_page_idx = 0
+  fix_state.auto_page_sessions = {}
+  fix_state.auto_completed_plans = 0
+  fix_state.auto_fixed_ids = {}
+  local fixed_id_seen = {}
+  local auto_model = (opts.model and opts.model ~= '') and opts.model or '<default>'
+  fix_state.analysis_model = auto_model
+  fix_state.fix_model = auto_model
+  local root_session_ts = os.date('%Y%m%d_%H%M%S')
+
+  local function record_fixed_ids(ids)
+    for _, raw_id in ipairs(ids or {}) do
+      local n = tonumber(raw_id)
+      if n and n > 0 and not fixed_id_seen[n] then
+        fixed_id_seen[n] = true
+        table.insert(fix_state.auto_fixed_ids, n)
+      end
+    end
+    table.sort(fix_state.auto_fixed_ids)
+  end
+
+  local function finish_all_auto_fix()
+    fix_state.all_done = true
+    if type(mb.clear_verify_bug_list) == 'function' then
+      mb.clear_verify_bug_list()
+    end
+    M.write_exit_info({
+      completed = true,
+      totalPages = #fix_state.auto_pages,
+      completedPages = #fix_state.auto_pages,
+      completedPlans = fix_state.auto_completed_plans,
+      totalPlans = fix_state.auto_completed_plans,
+    })
+    vim.notify(
+      string.format(
+        '[majiang bug fix] 🎉 全部 %d 个提交页面、共 %d 个 PLAN 已修复完成，正在自动退出...',
+        #fix_state.auto_pages,
+        fix_state.auto_completed_plans
+      ),
+      vim.log.levels.INFO
+    )
+    quit_auto_fix_nvim()
+  end
+
+  local run_auto_page
+
+  local function run_auto_plan_for_page(page_idx, page_info, page_bug_ids, page_session_rec)
+    local plan = fix_state.plans[fix_state.plan_idx]
+    if not plan then
+      run_auto_page(page_idx + 1)
+      return
+    end
+    fix_state.followup_round = 0
+    local raw_plan_ids = collect_plan_bug_ids(plan)
+    local plan_bug_ids = (#raw_plan_ids > 0) and raw_plan_ids or vim.deepcopy(page_bug_ids)
+    table.sort(plan_bug_ids)
+
+    local function after_plan_verified_continue()
+      if fix_state.plan_idx < #fix_state.plans then
+        fix_state.plan_idx = fix_state.plan_idx + 1
+        run_auto_plan_for_page(page_idx, page_info, page_bug_ids, page_session_rec)
+      else
+        run_auto_page(page_idx + 1)
+      end
+    end
+
+    local open_verify_list_or_advance
+
+    local function open_verify_refine_editor(raw_output)
+      local out_md = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_output.md', fix_state.plan_idx))
+      fix_state.current_plan_output_file = out_md
+      local body = tostring(raw_output or read_file(out_md) or '')
+      if not body:match('###%s*继续改进%s*\n*$') then
+        body = vim.trim(body) .. '\n\n' .. CONTINUE_HEADING .. '\n\n'
+      end
+      write_file(out_md, body)
+      local hint = string.format(
+        '[Bug Fix 验证重修 · %s · PLAN %d/%d] 在底部「### 继续改进」下输入修改说明按 Ctrl+Enter 重修，留空返回验证 Bug 列表页',
+        tostring(page_info.submitPageLabel or page_info.submitPage),
+        fix_state.plan_idx,
+        #fix_state.plans
+      )
+      open_editable_step_buffer(out_md, hint, function(_, edited_text)
+        local followup = M.extract_continue_improve_from_bottom(edited_text)
+        if followup == '' then
+          open_verify_list_or_advance(edited_text)
+          return
+        end
+        fix_state.followup_round = (fix_state.followup_round or 0) + 1
+        local r_idx = fix_state.followup_round
+        local pfile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_followup_%d_prompt.md', fix_state.plan_idx, r_idx))
+        local ofile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_followup_%d_result.json', fix_state.plan_idx, r_idx))
+        write_file(pfile, followup .. '\n')
+        run_agy_task(mb, {
+          prompt_file = pfile,
+          failure_prompt_file = out_md,
+          out_json = ofile,
+          conversation_id = fix_state.fix_conv_id,
+          model = fix_state.fix_model,
+          kind = 'fix',
+          title = string.format('[%s] PLAN %d/%d 验证重修 (#%d)', tostring(page_info.submitPageLabel or page_info.submitPage), fix_state.plan_idx, #fix_state.plans, r_idx),
+          brief = string.format('重修 [%s] PLAN %d: %s', tostring(page_info.submitPageLabel or page_info.submitPage), fix_state.plan_idx, plan.title or ''),
+          detail = followup:sub(1, 120),
+          set_last_fix = true,
+        }, function(res)
+          if not res.ok then
+            open_verify_refine_editor(read_file(out_md) or edited_text)
+            return
+          end
+          if res.conversationId and res.conversationId ~= '' then
+            fix_state.fix_conv_id = res.conversationId
+            page_session_rec.fixConvId = res.conversationId
+          end
+          local combined = string.format('%s\n\n---\n\n## 第 %d 轮继续改进回复\n\n%s', vim.trim(edited_text), r_idx, vim.trim(res.response or ''))
+          write_file(out_md, combined .. '\n')
+          open_verify_list_or_advance(combined)
+        end)
+      end, function(bufnr)
+        local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+        local ro_end = nil
+        for i = #buf_lines, 1, -1 do
+          if buf_lines[i]:match('^###%s*继续改进%s*$') then
+            ro_end = i
+            break
+          end
+        end
+        if ro_end then
+          protect_readonly_top_prefix(bufnr, ro_end, '[majiang bug fix] 上方输出只读，仅底部「### 继续改进」下方可编辑')
+        end
+        local total = vim.api.nvim_buf_line_count(bufnr)
+        pcall(vim.api.nvim_win_set_cursor, 0, { total, 0 })
+      end)
+    end
+
+    open_verify_list_or_advance = function(latest_output)
+      if not fix_state.verify_after_plan then
+        after_plan_verified_continue()
+        return
+      end
+      mb.open_verify_bug_list({
+        page_idx = page_idx,
+        total_pages = #fix_state.auto_pages,
+        submit_page = page_info.submitPage,
+        page_label = page_info.submitPageLabel,
+        plan_idx = fix_state.plan_idx,
+        total_plans = #fix_state.plans,
+        plan_title = plan.title,
+        plan_bug_ids = plan_bug_ids,
+        on_continue = function()
+          after_plan_verified_continue()
+        end,
+        on_refine = function()
+          open_verify_refine_editor(latest_output)
+        end,
+      })
+    end
+
+    local function launch_plan_fix()
+      local tpl = fetch_prompt_text({ 'bug', 'pull' }, 'fix-plan')
+      if tpl == '' then
+        tpl = '请按照下方 PLAN 实施代码修复、运行测试、同时编译 web 与 wx，并在完成后提交本地 git：\n'
+      end
+      local pfile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_prompt.md', fix_state.plan_idx))
+      local ofile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_result.json', fix_state.plan_idx))
+      local out_md = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_output.md', fix_state.plan_idx))
+      fix_state.current_plan_output_file = out_md
+      write_file(pfile, tpl .. '\n\n' .. plan.full_markdown .. '\n')
+
+      run_agy_task(mb, {
+        prompt_file = pfile,
+        failure_prompt_file = pfile,
+        out_json = ofile,
+        conversation_id = fix_state.fix_conv_id,
+        model = fix_state.fix_model,
+        kind = 'fix',
+        title = string.format(
+          '[提交页 %d/%d: %s] PLAN %d/%d: %s',
+          page_idx,
+          #fix_state.auto_pages,
+          tostring(page_info.submitPageLabel or page_info.submitPage),
+          fix_state.plan_idx,
+          #fix_state.plans,
+          plan.title
+        ),
+        brief = string.format('自动修复 [%s] PLAN %d: %s', tostring(page_info.submitPageLabel or page_info.submitPage), fix_state.plan_idx, plan.title),
+        detail = string.format('按提交页面 [%s] 自动执行 PLAN %d/%d，关联 Bug：%s', tostring(page_info.submitPage), fix_state.plan_idx, #fix_state.plans, table.concat(plan_bug_ids, ',')),
+        set_last_fix = true,
+      }, function(res)
+        if not res.ok then
+          vim.notify(
+            string.format('[majiang bug fix] ❌ 提交页 [%s] PLAN %d 修复失败：%s', tostring(page_info.submitPageLabel or page_info.submitPage), fix_state.plan_idx, tostring(res.error or 'unknown')),
+            vim.log.levels.ERROR
+          )
+          M.write_exit_info({ completed = false })
+          return
+        end
+        if res.conversationId and res.conversationId ~= '' then
+          fix_state.fix_conv_id = res.conversationId
+          page_session_rec.fixConvId = res.conversationId
+        end
+        local out_body = vim.trim(tostring(res.response or '')) .. '\n\n' .. CONTINUE_HEADING .. '\n\n'
+        write_file(out_md, out_body)
+        fix_state.auto_completed_plans = (fix_state.auto_completed_plans or 0) + 1
+        page_session_rec.completedPlans = (page_session_rec.completedPlans or 0) + 1
+        record_fixed_ids(plan_bug_ids)
+        M.write_exit_info({ completed = false })
+
+        if #plan_bug_ids > 0 and type(mb.batch_update_bug_status) == 'function' then
+          mb.batch_update_bug_status(plan_bug_ids, 'pending_verify', function()
+            open_verify_list_or_advance(out_body)
+          end)
+        else
+          open_verify_list_or_advance(out_body)
+        end
+      end)
+    end
+
+    if #plan_bug_ids > 0 and type(mb.batch_update_bug_status) == 'function' then
+      mb.batch_update_bug_status(plan_bug_ids, 'in_progress', function()
+        launch_plan_fix()
+      end)
+    else
+      launch_plan_fix()
+    end
+  end
+
+  run_auto_page = function(page_idx)
+    if page_idx > #fix_state.auto_pages then
+      finish_all_auto_fix()
+      return
+    end
+    fix_state.auto_page_idx = page_idx
+    local page_info = fix_state.auto_pages[page_idx]
+    local safe_page_slug = tostring(page_info.submitPage or 'page'):gsub('[^%w_%-]', '_')
+
+    local function execute_page_with_ids(page_bug_ids)
+      table.sort(page_bug_ids)
+      if #page_bug_ids == 0 then
+        run_auto_page(page_idx + 1)
+        return
+      end
+      fix_state.selected_ids = vim.deepcopy(page_bug_ids)
+      fix_state.analysis_conv_id = '<new>'
+      fix_state.fix_conv_id = nil
+      fix_state.plans = {}
+      fix_state.plan_idx = 1
+      fix_state.session_dir = vim.fs.joinpath(
+        rt.dir,
+        'fix_sessions',
+        string.format('auto_%s_p%d_%s', root_session_ts, page_idx, safe_page_slug)
+      )
+      vim.fn.mkdir(fix_state.session_dir, 'p')
+
+      local page_session_rec = {
+        submitPage = page_info.submitPage,
+        submitPageLabel = page_info.submitPageLabel,
+        bugIds = vim.deepcopy(page_bug_ids),
+        analysisConvId = '',
+        fixConvId = '',
+        completedPlans = 0,
+      }
+      table.insert(fix_state.auto_page_sessions, page_session_rec)
+
+      local prompt_file = vim.fs.joinpath(fix_state.session_dir, '01_analysis_prompt.md')
+      local out_json = vim.fs.joinpath(fix_state.session_dir, '01_analysis_result.json')
+      fix_state.analysis_prompt_file = prompt_file
+      local content = build_auto_page_analysis_prompt(mb, page_info, page_bug_ids)
+      write_file(prompt_file, content)
+
+      local id_str = table.concat(vim.tbl_map(function(i) return '#' .. tostring(i) end, page_bug_ids), ',')
+      run_agy_task(mb, {
+        prompt_file = prompt_file,
+        failure_prompt_file = prompt_file,
+        out_json = out_json,
+        conversation_id = '<new>',
+        model = fix_state.analysis_model,
+        kind = 'analysis',
+        title = string.format('[提交页 %d/%d: %s] AI 调研分析 Bug %s', page_idx, #fix_state.auto_pages, tostring(page_info.submitPageLabel or page_info.submitPage), id_str),
+        brief = string.format('自动分析 [%s] %s', tostring(page_info.submitPageLabel or page_info.submitPage), id_str),
+        detail = string.format('按提交页面 [%s] 自动拉取并分析工单（%s）', tostring(page_info.submitPage), id_str),
+        set_last_analysis = true,
+      }, function(res)
+        if not res.ok then
+          vim.notify(
+            string.format('[majiang bug fix] ❌ 提交页 [%s] 分析失败：%s', tostring(page_info.submitPageLabel or page_info.submitPage), tostring(res.error or 'unknown')),
+            vim.log.levels.ERROR
+          )
+          M.write_exit_info({ completed = false })
+          return
+        end
+        local conv_id = (res.conversationId and res.conversationId ~= '') and res.conversationId or '<new>'
+        fix_state.analysis_conv_id = conv_id
+        fix_state.fix_conv_id = conv_id
+        page_session_rec.analysisConvId = conv_id ~= '<new>' and conv_id or ''
+        page_session_rec.fixConvId = conv_id ~= '<new>' and conv_id or ''
+
+        local plan_text = tostring(res.response or '')
+        local plan_file = vim.fs.joinpath(fix_state.session_dir, '02_improvement_plan.md')
+        fix_state.plan_file = plan_file
+        write_file(plan_file, plan_text .. '\n')
+        fix_state.plans = M.parse_improvement_plans(plan_text)
+        fix_state.plan_idx = 1
+        M.write_exit_info({ completed = false })
+
+        if #fix_state.plans == 0 then
+          run_auto_page(page_idx + 1)
+          return
+        end
+        run_auto_plan_for_page(page_idx, page_info, page_bug_ids, page_session_rec)
+      end)
+    end
+
+    -- Pull fresh tickets + messages specifically for this submission page via POST /api/bugs/by-page
+    if type(mb._http_request_async) == 'function' then
+      mb._http_request_async('POST', '/api/bugs/by-page', {
+        submitPage = page_info.submitPage,
+        actionableOnly = true,
+        excludeSystemAi = true,
+        includeDetails = true,
+      }, function(pres)
+        if pres and pres.ok and type(pres.data) == 'table' and pres.data.ok and type(pres.data.items) == 'table' then
+          if type(mb.upsert_bug_details) == 'function' then
+            mb.upsert_bug_details(pres.data.items)
+          end
+          local fresh_ids = {}
+          for _, it in ipairs(pres.data.items) do
+            local bid = it and it.bug and tonumber(it.bug.id)
+            if bid and bid > 0 then
+              table.insert(fresh_ids, bid)
+            end
+          end
+          execute_page_with_ids(fresh_ids)
+        else
+          execute_page_with_ids(vim.deepcopy(page_info.bugIds or {}))
+        end
+      end)
+    else
+      execute_page_with_ids(vim.deepcopy(page_info.bugIds or {}))
+    end
+  end
+
+  vim.notify('[majiang bug fix] 正在同步全部 Bug 并按玩家提交页面拉取待修复列表...', vim.log.levels.INFO)
+  mb.sync_incremental({ full = true, silent = true, force_render = true }, function()
+    if type(mb._http_request_async) == 'function' then
+      mb._http_request_async('POST', '/api/bugs/pages', {
+        status = 'all',
+        actionableOnly = true,
+        excludeSystemAi = true,
+        submitPage = fix_state.filter_page,
+      }, function(pres)
+        local pages = nil
+        if pres and pres.ok and type(pres.data) == 'table' and pres.data.ok and type(pres.data.pages) == 'table' then
+          pages = pres.data.pages
+        else
+          pages = compute_fallback_pages_from_state(rt.state, fix_state.filter_page)
+        end
+        fix_state.auto_pages = pages or {}
+        if #fix_state.auto_pages == 0 then
+          vim.notify('[majiang bug fix] 当前没有待修复的 Bug，自动退出。', vim.log.levels.INFO)
+          finish_all_auto_fix()
+          return
+        end
+        run_auto_page(1)
+      end)
+    else
+      fix_state.auto_pages = compute_fallback_pages_from_state(rt.state, fix_state.filter_page)
+      if #fix_state.auto_pages == 0 then
+        finish_all_auto_fix()
+        return
+      end
+      run_auto_page(1)
+    end
+  end)
+  return true
 end
 
 function M._get_state()

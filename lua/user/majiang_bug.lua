@@ -19,7 +19,10 @@ local REPLY_MARKER = '### 在下面填写你的回复'
 local OPEN_BROWSER_TAG = '[浏览器打开]'
 local VIEW_IN_PAGE_TAG = '[在页面中查看]'
 local JUMP_GAME_SCENE_TAG = '[查看游戏中表现]'
-local AI_ANALYZE_TAG = '[AI分析]'
+local AI_ANALYZE_TAG = '[AI修bug]'
+local VERIFY_CONTINUE_TAG = '[验证通过·继续下一项]'
+local VERIFY_REFINE_TAG = '[有问题·继续改进]'
+local VERIFY_INGAME_LIST_TAG = '[打开游戏内Bug列表]'
 local DEFAULT_PAGE_LIMIT = 50
 local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧大复选框（╭───╮未选 / ┏━✔━┓已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter（或 <leader>+回车）提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
 local FIX_STATUS_HELP_LINE = '> 状态说明：[待确认]玩家新提交待主人确认 | [待处理]已确认待排查 | [等待修复]已定位待修复 | [处理中]正在修复中 | [等待验收]已修复待验收 | [已验收]验收通过 | [已关闭]无需修复/已归档 | [delete]永久删除工单'
@@ -87,6 +90,7 @@ local runtime = {
   guard_in_progress = false,
   fix_mode = false,
   fix_selected_ids = {},
+  verify_ctx = nil,
   repo_root = nil,
   saved_index_view = nil,
   last_opened_bug_id = nil,
@@ -259,6 +263,9 @@ end
 
 function M.format_sort_line(sort_key)
   local lbl = SORT_KEY_TO_LABEL[sort_key] or '更新时间'
+  if runtime.verify_ctx then
+    return string.format('# [按%s排序]  %s  %s  %s', lbl, VERIFY_CONTINUE_TAG, VERIFY_REFINE_TAG, VERIFY_INGAME_LIST_TAG)
+  end
   if runtime.fix_mode then
     return string.format('# [按%s排序]  %s (已选 %d 个)', lbl, AI_ANALYZE_TAG, M.count_selected_fix_bugs())
   end
@@ -471,7 +478,10 @@ function M.render_index_lines(dir, st, display_sort_key)
   local sort_line = M.format_sort_line(sort_key)
   local entries = sorted_bug_ids_from_files(dir, st, st.sort_by or 'updated')
   local out = { sort_line }
-  if runtime.fix_mode then
+  if runtime.verify_ctx then
+    table.insert(out, runtime.verify_ctx.progress_line or '> 🔎 验证进度：当前 PLAN 已修复完成，请在下方列表中跳转游戏界面验证')
+    table.insert(out, runtime.verify_ctx.help_line or '> 验证操作：在任意 Bug 行点 [查看游戏中表现]（回车）跳转对应游戏界面；按 y（或点 [验证通过·继续下一项]）继续；按 n（或点 [有问题·继续改进]）补充重修。')
+  elseif runtime.fix_mode then
     table.insert(out, FIX_OP_HELP_LINE)
     table.insert(out, FIX_STATUS_HELP_LINE)
   end
@@ -489,7 +499,10 @@ function M.render_index_lines(dir, st, display_sort_key)
     end
   end
   table.insert(out, '')
-  if runtime.fix_mode then
+  if runtime.verify_ctx then
+    table.insert(out, runtime.verify_ctx.progress_line or '> 🔎 验证进度：当前 PLAN 已修复完成，请在下方列表中跳转游戏界面验证')
+    table.insert(out, runtime.verify_ctx.help_line or '> 验证操作：在任意 Bug 行点 [查看游戏中表现]（回车）跳转对应游戏界面；按 y（或点 [验证通过·继续下一项]）继续；按 n（或点 [有问题·继续改进]）补充重修。')
+  elseif runtime.fix_mode then
     table.insert(out, FIX_OP_HELP_LINE)
     table.insert(out, FIX_STATUS_HELP_LINE)
   end
@@ -643,7 +656,8 @@ function M.apply_buffer_highlights(bufnr)
   M.setup_highlights()
   vim.api.nvim_buf_clear_namespace(bufnr, NS, 0, -1)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-  local is_fix_index = (vim.b[bufnr].majiang_bug_kind == 'index') and runtime.fix_mode
+  local is_fix_index = (vim.b[bufnr].majiang_bug_kind == 'index') and runtime.fix_mode and (runtime.verify_ctx == nil)
+  local is_verify_index = (vim.b[bufnr].majiang_bug_kind == 'index') and (runtime.verify_ctx ~= nil)
   local function hl_pattern(row0, line, pat, group)
     local start_idx = 1
     while true do
@@ -669,8 +683,12 @@ function M.apply_buffer_highlights(bufnr)
       cur_bug_id = nil
       cur_bug_checked = false
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, { end_col = #line, hl_group = 'MajiangBugSortBar', priority = 180 })
+      hl_pattern(row0, line, '%[AI修bug%]', 'MajiangBugAiAction')
       hl_pattern(row0, line, '%[AI分析%]', 'MajiangBugAiAction')
-    elseif line:match('^>%s*操作说明：') or line:match('^>%s*状态说明：') then
+      hl_pattern(row0, line, '%[验证通过·继续下一项%]', 'MajiangBugAiAction')
+      hl_pattern(row0, line, '%[有问题·继续改进%]', 'MajiangBugUncommitted')
+      hl_pattern(row0, line, '%[打开游戏内Bug列表%]', 'MajiangBugJumpScene')
+    elseif line:match('^>%s*操作说明：') or line:match('^>%s*状态说明：') or line:match('^>%s*🔎%s*验证进度：') or line:match('^>%s*验证操作：') then
       cur_bug_id = nil
       cur_bug_checked = false
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, { end_col = #line, hl_group = 'MajiangBugHelpDesc', priority = 170 })
@@ -681,7 +699,17 @@ function M.apply_buffer_highlights(bufnr)
       hl_pattern(row0, line, '^#%d+%[%d+%]', 'MajiangBugId')
       hl_pattern(row0, line, '%[%d+%*新回复%]', 'MajiangBugNewReply')
       hl_pattern(row0, line, '%[未提交%]', 'MajiangBugUncommitted')
-      if is_fix_index then
+      if is_verify_index then
+        local vid = tonumber(line:match('^#(%d+)%[%d+%]'))
+        local pset = runtime.verify_ctx and runtime.verify_ctx.plan_bug_set or {}
+        if vid and pset[vid] then
+          vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
+            virt_text = { { '★[本PLAN已修]', 'MajiangBugAiAction' }, { ' ', 'Normal' } },
+            virt_text_pos = 'inline',
+            priority = 250,
+          })
+        end
+      elseif is_fix_index then
         cur_bug_id = tonumber(line:match('^#(%d+)%[%d+%]'))
         cur_bug_checked = cur_bug_id ~= nil and runtime.fix_selected_ids[cur_bug_id] == true
         vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
@@ -880,6 +908,27 @@ local function http_request_async(method, url_path, body, cb)
   try_idx(1)
 end
 
+local function ensure_local_web_7567_up()
+  if runtime.open_url_fn then
+    return
+  end
+  local web_base = (runtime.web_base or 'http://localhost:7567'):gsub('/+$', '')
+  if not web_base:match('^http://localhost:7567$') and not web_base:match('^http://127%.0%.0%.1:7567$') then
+    return
+  end
+  local chk = vim.system({ 'lsof', '-ti', 'tcp:7567', '-sTCP:LISTEN' }, { text = true }):wait(1500)
+  if chk and chk.code == 0 and vim.trim(chk.stdout or '') ~= '' then
+    return
+  end
+  local root = runtime.repo_root or vim.env.MAJIANG_REPO_ROOT or '/Users/suremoon/workspace/majiang'
+  local majiang_cli = vim.fs.joinpath(root, 'scripts', 'majiang')
+  if vim.fn.filereadable(majiang_cli) == 1 then
+    pcall(function()
+      vim.system({ 'node', majiang_cli, 'server', 'web', 'start' }, { cwd = root }):wait(4000)
+    end)
+  end
+end
+
 local function open_browser_for_bug(id)
   local web_base = (runtime.web_base or 'http://localhost:7567'):gsub('/+$', '')
   local url = string.format('%s/?bugId=%d', web_base, tonumber(id))
@@ -887,6 +936,7 @@ local function open_browser_for_bug(id)
     runtime.open_url_fn(url)
     return url
   end
+  ensure_local_web_7567_up()
   local opener = vim.fn.has('macunix') == 1 and 'open' or 'xdg-open'
   vim.system({ opener, url }, { detach = true })
   vim.notify('已在浏览器打开：' .. url, vim.log.levels.INFO)
@@ -900,9 +950,24 @@ local function open_game_scene_for_bug(id)
     runtime.open_url_fn(url)
     return url
   end
+  ensure_local_web_7567_up()
   local opener = vim.fn.has('macunix') == 1 and 'open' or 'xdg-open'
   vim.system({ opener, url }, { detach = true })
   vim.notify('已在浏览器打开查看游戏中表现（跳转对应页面）：' .. url, vim.log.levels.INFO)
+  return url
+end
+
+local function open_in_game_bug_center()
+  local web_base = (runtime.web_base or 'http://localhost:7567'):gsub('/+$', '')
+  local url = string.format('%s/?bugCenter=1', web_base)
+  if runtime.open_url_fn then
+    runtime.open_url_fn(url)
+    return url
+  end
+  ensure_local_web_7567_up()
+  local opener = vim.fn.has('macunix') == 1 and 'open' or 'xdg-open'
+  vim.system({ opener, url }, { detach = true })
+  vim.notify('已在浏览器打开游戏内全部 Bug 列表页：' .. url, vim.log.levels.INFO)
   return url
 end
 
@@ -1333,6 +1398,17 @@ function M.sync_incremental(opts, cb)
             description = tostring(bug_obj.description or ''),
             severity = tostring(bug_obj.severity or 'unfriendly_ux'),
             server_status = tostring(bug_obj.status or 'open'),
+            game_mode = tostring(bug_obj.gameMode or ''),
+            stage = tonumber(bug_obj.stage) or 0,
+            submit_page = tostring(bug_obj.submitPage or ''),
+            submit_page_label = tostring(bug_obj.submitPageLabel or ''),
+            device_info = type(bug_obj.deviceInfo) == 'table' and bug_obj.deviceInfo or nil,
+            has_replay = bug_obj.hasReplay == true,
+            replay_kind = tostring(bug_obj.replayKind or ''),
+            player_id = tonumber(bug_obj.playerId) or 0,
+            player_openid = tostring(bug_obj.playerOpenId or ''),
+            player_nickname = tostring(bug_obj.playerNickname or ''),
+            player_share_code = tostring(bug_obj.playerShareCode or ''),
             dirty_status = dirty_status,
             has_uncommitted_draft = prev and prev.has_uncommitted_draft or false,
             player_deleted = false,
@@ -1551,6 +1627,17 @@ function M.refresh_single_bug(id, cb)
       description = tostring(b.description or ''),
       severity = tostring(b.severity or 'unfriendly_ux'),
       server_status = tostring(b.status or 'open'),
+      game_mode = tostring(b.gameMode or ''),
+      stage = tonumber(b.stage) or 0,
+      submit_page = tostring(b.submitPage or ''),
+      submit_page_label = tostring(b.submitPageLabel or ''),
+      device_info = type(b.deviceInfo) == 'table' and b.deviceInfo or nil,
+      has_replay = b.hasReplay == true,
+      replay_kind = tostring(b.replayKind or ''),
+      player_id = tonumber(b.playerId) or 0,
+      player_openid = tostring(b.playerOpenId or ''),
+      player_nickname = tostring(b.playerNickname or ''),
+      player_share_code = tostring(b.playerShareCode or ''),
       dirty_status = dirty_status,
       has_uncommitted_draft = prev and prev.has_uncommitted_draft or false,
       player_deleted = false,
@@ -1647,7 +1734,10 @@ end
 -- ==========================
 local function is_help_legend_line(line)
   local s = tostring(line or '')
-  return s:match('^>%s*操作说明：') ~= nil or s:match('^>%s*状态说明：') ~= nil
+  return s:match('^>%s*操作说明：') ~= nil
+    or s:match('^>%s*状态说明：') ~= nil
+    or s:match('^>%s*🔎%s*验证进度：') ~= nil
+    or s:match('^>%s*验证操作：') ~= nil
 end
 
 local function bug_id_at_index_cursor(bufnr)
@@ -2117,7 +2207,28 @@ local function attach_index_buffer(bufnr)
   local function trigger_index_action()
     local id, kind = bug_id_at_index_cursor(bufnr)
     if kind == 'sort_bar' then
-      if runtime.fix_mode and cursor_is_on_tag(AI_ANALYZE_TAG) then
+      if runtime.verify_ctx then
+        if cursor_is_on_tag(VERIFY_CONTINUE_TAG) then
+          local ctx = runtime.verify_ctx
+          runtime.verify_ctx = nil
+          if ctx and ctx.on_continue then
+            ctx.on_continue()
+          end
+          return
+        end
+        if cursor_is_on_tag(VERIFY_REFINE_TAG) then
+          local ctx = runtime.verify_ctx
+          runtime.verify_ctx = nil
+          if ctx and ctx.on_refine then
+            ctx.on_refine()
+          end
+          return
+        end
+        if cursor_is_on_tag(VERIFY_INGAME_LIST_TAG) then
+          open_in_game_bug_center()
+          return
+        end
+      elseif runtime.fix_mode and cursor_is_on_tag(AI_ANALYZE_TAG) then
         local fixer = require('user.majiang_bug_fix')
         fixer.start_ai_analysis_flow(M, M.get_selected_fix_bug_ids(), { repo_root = runtime.repo_root })
         return
@@ -2145,7 +2256,30 @@ local function attach_index_buffer(bufnr)
   end
 
   map('n', '<CR>', trigger_index_action, 'Majiang Bug: 触发按钮 / 打开详情（回车）')
-  map('n', '<C-]>', trigger_index_action, 'Majiang Bug: 启动AI分析 / 应用排序 / 浏览器打开 / 查看游戏中表现 / 打开子页面')
+  map('n', '<C-]>', trigger_index_action, 'Majiang Bug: 启动AI修bug / 应用排序 / 浏览器打开 / 查看游戏中表现 / 打开子页面')
+
+  if runtime.verify_ctx then
+    map('n', 'y', function()
+      if not runtime.verify_ctx then
+        return
+      end
+      local ctx = runtime.verify_ctx
+      runtime.verify_ctx = nil
+      if ctx.on_continue then
+        ctx.on_continue()
+      end
+    end, 'Majiang Bug Fix Verify: 验证通过并继续下一 PLAN（全部完成后自动退出）')
+    map('n', 'n', function()
+      if not runtime.verify_ctx then
+        return
+      end
+      local ctx = runtime.verify_ctx
+      runtime.verify_ctx = nil
+      if ctx.on_refine then
+        ctx.on_refine()
+      end
+    end, 'Majiang Bug Fix Verify: 补充修改意见继续改进当前 PLAN')
+  end
 
   local function commit_current()
     local id = bug_id_at_index_cursor(bufnr)
@@ -2603,6 +2737,7 @@ function M.open(opts)
   end
   runtime.fix_mode = enable_fix
   runtime.fix_selected_ids = {}
+  runtime.verify_ctx = nil
   runtime.saved_index_view = nil
   runtime.saved_index_bug_offset = 0
   runtime.last_opened_bug_id = nil
@@ -2618,6 +2753,141 @@ end
 function M.open_fix(opts)
   return M.open(vim.tbl_extend('force', opts or {}, { fix_mode = true }))
 end
+
+function M.upsert_bug_details(items)
+  local dir = runtime.dir
+  local st = runtime.state
+  if not dir or not st or type(items) ~= 'table' then
+    return
+  end
+  local changed = false
+  for _, item in ipairs(items) do
+    local b = item and item.bug
+    local id = b and tonumber(b.id)
+    if id and id > 0 and not b.playerDeleted and tostring(b.status or '') ~= 'deleted' then
+      local msgs = type(item.messages) == 'table' and item.messages or {}
+      local prev = st.bugs[tostring(id)]
+      local dirty_status = prev and prev.dirty_status or nil
+      if dirty_status == b.status then
+        dirty_status = nil
+      end
+      st.bugs[tostring(id)] = {
+        id = id,
+        revision = tonumber(b.revision) or 0,
+        last_message_id = msgs[#msgs] and tonumber(msgs[#msgs].id) or (tonumber(b.lastMessageId) or 0),
+        message_count = math.max(#msgs, tonumber(b.messageCount) or 0),
+        new_reply_count = prev and (tonumber(prev.new_reply_count) or 0) or math.max(0, tonumber(b.unreadForAdmin) or 0),
+        title = tostring(b.title or ''),
+        description = tostring(b.description or ''),
+        severity = tostring(b.severity or 'unfriendly_ux'),
+        server_status = tostring(b.status or 'open'),
+        game_mode = tostring(b.gameMode or ''),
+        stage = tonumber(b.stage) or 0,
+        submit_page = tostring(b.submitPage or ''),
+        submit_page_label = tostring(b.submitPageLabel or ''),
+        device_info = type(b.deviceInfo) == 'table' and b.deviceInfo or nil,
+        has_replay = b.hasReplay == true,
+        replay_kind = tostring(b.replayKind or ''),
+        player_id = tonumber(b.playerId) or 0,
+        player_openid = tostring(b.playerOpenId or ''),
+        player_nickname = tostring(b.playerNickname or ''),
+        player_share_code = tostring(b.playerShareCode or ''),
+        dirty_status = dirty_status,
+        has_uncommitted_draft = prev and prev.has_uncommitted_draft or false,
+        player_deleted = false,
+        updated_at = tonumber(b.updatedAt) or 0,
+        created_at = tonumber(b.createdAt) or 0,
+        messages = msgs,
+        submit_error = prev and prev.submit_error or nil,
+      }
+      if (tonumber(b.revision) or 0) > (tonumber(st.rev) or 0) then
+        st.rev = tonumber(b.revision) or st.rev
+      end
+      write_bug_file_and_refresh_buf(id)
+      changed = true
+    end
+  end
+  if changed then
+    save_state(dir, st)
+    M.rebuild_index_from_files()
+  end
+end
+
+function M.open_verify_bug_list(ctx)
+  ctx = ctx or {}
+  local pset = {}
+  local id_tags = {}
+  for _, raw_id in ipairs(ctx.plan_bug_ids or {}) do
+    local n = tonumber(raw_id)
+    if n and n > 0 and not pset[n] then
+      pset[n] = true
+      table.insert(id_tags, '#' .. tostring(n))
+    end
+  end
+  local bug_str = #id_tags > 0 and table.concat(id_tags, ', ') or '无显式关联ID'
+  runtime.verify_ctx = {
+    plan_bug_ids = ctx.plan_bug_ids or {},
+    plan_bug_set = pset,
+    on_continue = ctx.on_continue,
+    on_refine = ctx.on_refine,
+    progress_line = string.format(
+      '> 🔎 验证进度：提交页 %d/%d「%s」· PLAN %d/%d「%s」已修复完成（本PLAN修复：%s）',
+      tonumber(ctx.page_idx) or 1,
+      tonumber(ctx.total_pages) or 1,
+      tostring(ctx.page_label or ctx.submit_page or '全部'),
+      tonumber(ctx.plan_idx) or 1,
+      tonumber(ctx.total_plans) or 1,
+      tostring(ctx.plan_title or ''),
+      bug_str
+    ),
+    help_line = '> 验证操作：在任意 Bug 行点 [查看游戏中表现]（回车）跳转对应游戏界面；按 y（或点 [验证通过·继续下一项]）继续（全部修完自动退出）；按 n（或点 [有问题·继续改进]）补充重修本 PLAN。',
+  }
+  runtime.saved_index_view = nil
+  M.rebuild_index_from_files()
+  local bufnr = M.open_index_buffer()
+  -- Position cursor cleanly on the first bug belonging to the current PLAN (or row 1 if none)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local target_row = 1
+  for i, l in ipairs(lines) do
+    local bid = tonumber(l:match('^#(%d+)%[%d+%]') or '')
+    if bid and pset[bid] then
+      target_row = i
+      break
+    end
+  end
+  pcall(vim.api.nvim_win_set_cursor, 0, { target_row, 0 })
+  return bufnr
+end
+
+function M.clear_verify_bug_list()
+  runtime.verify_ctx = nil
+end
+
+function M.open_auto_fix(opts)
+  opts = opts or {}
+  local fixer = require('user.majiang_bug_fix')
+  local ok, lock_err = fixer.acquire_lock(opts)
+  if not ok then
+    vim.notify('[majiang bug fix] ❌ ' .. tostring(lock_err), vim.log.levels.ERROR)
+    if opts.throw_on_lock_error then
+      error(tostring(lock_err))
+    end
+    return nil, lock_err
+  end
+  fixer.configure_session(opts)
+  M.stop_timers()
+  runtime.fix_mode = false
+  runtime.fix_selected_ids = {}
+  runtime.verify_ctx = nil
+  runtime.saved_index_view = nil
+  runtime.saved_index_bug_offset = 0
+  runtime.last_opened_bug_id = nil
+  runtime.repo_root = opts.repo_root or vim.env.MAJIANG_REPO_ROOT or runtime.repo_root
+  M.init_workspace(opts)
+  return fixer.start_auto_fix_by_page_flow(M, opts)
+end
+
+M._http_request_async = http_request_async
 
 function M.sync_headless(opts)
   M.init_workspace(opts)
