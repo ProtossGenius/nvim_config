@@ -206,9 +206,11 @@ local function mock_http(method, url_path, body, cb)
   cb({ ok = false, status = 404, data = nil })
 end
 
--- 1. Open workspace & verify initial pull filters out playerDeleted (#103), escapes `#` -> `>#`, renders exact headers & sort bars
+-- 1. Open workspace (plain mode with fix_mode=false to verify pure list/reply/sort invariants)
 local idx_buf = mb.open({
   dir = tmpdir,
+  fix_mode = false,
+  skip_lock = true,
   web_base = 'http://localhost:7567',
   http_fn = mock_http,
   open_url_fn = function(url)
@@ -536,6 +538,21 @@ assert_eq(paged_offsets[1], 0, 'Page 1 offset=0')
 assert_eq(paged_offsets[2], 2, 'Page 2 offset=2')
 assert_eq(paged_offsets[3], 4, 'Page 3 offset=4')
 assert_eq(rt_pg.sync_in_flight, false, 'sync_in_flight cleanly cleared after pagination')
+
+-- Verify default unified `mb.open()` enables fix_mode (left 2-row inline checkbox + [AI分析]) out of the box
+local unified_dir = vim.fn.tempname() .. '_majiang_bug_unified'
+vim.fn.mkdir(unified_dir, 'p')
+local u_buf = mb.open({
+  dir = unified_dir,
+  skip_lock = true,
+  web_base = 'http://localhost:7567',
+  http_fn = rt_pg.http_fn,
+})
+mb.stop_timers()
+local u_lines = vim.api.nvim_buf_get_lines(u_buf, 0, -1, false)
+assert_true(u_lines[1]:find('%[AI分析%]') ~= nil, 'Default unified mb.open() includes [AI分析] in top bar')
+assert_eq(mb.get_bug_checkbox_visual(u_buf, 301), 'unchecked', 'Default unified mb.open() renders enlarged unchecked box for #301')
+vim.fn.delete(unified_dir, 'rf')
 
 -- Cleanup
 mb.stop_timers()

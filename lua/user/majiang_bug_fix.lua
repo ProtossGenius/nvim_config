@@ -13,25 +13,36 @@
 local M = {}
 
 local uv = vim.uv or vim.loop
-local LOCK_PATH = '/tmp/majiang-bug-fix.lock.json'
+local LOCK_PATH = '/tmp/majiang-bug-pull.lock.json'
+local LEGACY_LOCK_PATH = '/tmp/majiang-bug-fix.lock.json'
 local CONTINUE_HEADING = '### 继续改进'
+local PLAN_HL_NS = vim.api.nvim_create_namespace('majiang_bug_active_plan_hl')
 
 local fix_state = {
   lock_owned_by_nvim = false,
+  lock_path = nil,
   repo_root = nil,
+  exit_info_file = nil,
+  all_done = false,
   session_dir = nil,
+  analysis_prompt_file = nil,
+  plan_file = nil,
   selected_ids = {},
   analysis_conv_id = nil,
   analysis_model = '<default>',
-  analysis_model_label = '默认模型',
+  analysis_model_label = nil,
   fix_conv_id = nil,
   fix_model = '<default>',
-  fix_model_label = '默认模型',
+  fix_model_label = nil,
   cached_models = nil,
   plans = {},
   plan_idx = 1,
   comment_round = 0,
+  followup_round = 0,
+  interrupt_round = 0,
   current_plan_output_file = nil,
+  active_term_ctx = nil,
+  vim_leave_registered = false,
   hooks = {}, -- injectable hooks for deterministic headless Neovim specs
 }
 
@@ -73,11 +84,20 @@ end
 
 function M.acquire_lock(opts)
   opts = opts or {}
-  if opts.lock_held_by_cli or vim.env.MAJIANG_BUG_FIX_LOCK_HELD == '1' or opts.skip_lock then
+  if opts.lock_held_by_cli or opts.skip_lock or (not opts.lock_path and vim.env.MAJIANG_BUG_FIX_LOCK_HELD == '1') then
     fix_state.lock_owned_by_nvim = false
     return true
   end
-  local lock_path = opts.lock_path or LOCK_PATH
+  local lock_path = opts.lock_path or vim.env.MAJIANG_BUG_LOCK_PATH or LOCK_PATH
+  if not opts.lock_path and not vim.env.MAJIANG_BUG_LOCK_PATH then
+    local legacy_raw = read_file(LEGACY_LOCK_PATH)
+    if legacy_raw and legacy_raw ~= '' then
+      local lok, linfo = pcall(vim.json.decode, legacy_raw)
+      if lok and type(linfo) == 'table' and is_pid_alive(linfo.pid) then
+        return false, string.format('当前已有一个 bug pull 正在运行（PID: %s，启动时间: %s），同时只能运行一个 bug pull！', tostring(linfo.pid), tostring(linfo.startedAt or ''))
+      end
+    end
+  end
   local payload = vim.json.encode({
     pid = vim.fn.getpid(),
     startedAt = os.date('!%Y-%m-%dT%H:%M:%SZ'),
@@ -102,14 +122,14 @@ function M.acquire_lock(opts)
       end
     end
     if active then
-      return false, string.format('当前已有一个 bug fix 正在运行（PID: %s，启动时间: %s），同时只能运行一个 bug fix！', tostring(active.pid), tostring(active.startedAt or ''))
+      return false, string.format('当前已有一个 bug pull 正在运行（PID: %s，启动时间: %s），同时只能运行一个 bug pull！', tostring(active.pid), tostring(active.startedAt or ''))
     end
     pcall(os.remove, lock_path)
     if err_name and err_name ~= 'EEXIST' then
       -- retry after removing stale/unreadable file
     end
   end
-  return false, '无法获取 bug fix 互斥锁：' .. lock_path
+  return false, '无法获取 bug pull 互斥锁：' .. lock_path
 end
 
 function M.release_lock()
@@ -139,6 +159,56 @@ local function detect_repo_root(opts)
     return cwd
   end
   return '/Users/suremoon/workspace/majiang'
+end
+
+function M.write_exit_info(extra)
+  local target = fix_state.exit_info_file
+  if not target or target == '' then
+    return
+  end
+  extra = extra or {}
+  local ana_id = (fix_state.analysis_conv_id and fix_state.analysis_conv_id ~= '<new>') and fix_state.analysis_conv_id or ''
+  local fix_id = (fix_state.fix_conv_id and fix_state.fix_conv_id ~= '<new>') and fix_state.fix_conv_id or ''
+  local completed = extra.completed ~= nil and extra.completed or fix_state.all_done
+  if not completed and ana_id == '' and fix_id == '' then
+    return
+  end
+  local payload = {
+    completed = (completed == true),
+    repoRoot = fix_state.repo_root or detect_repo_root({}),
+    selectedIds = fix_state.selected_ids or {},
+    completedPlans = extra.completedPlans or (completed and #fix_state.plans or math.max(0, (fix_state.plan_idx or 1) - 1)),
+    totalPlans = #(fix_state.plans or {}),
+    analysisConvId = ana_id,
+    fixConvId = fix_id,
+    updatedAt = os.date('!%Y-%m-%dT%H:%M:%SZ'),
+  }
+  local ok, encoded = pcall(vim.json.encode, payload)
+  if ok and encoded then
+    write_file(target, encoded .. '\n')
+  end
+end
+
+function M.configure_session(opts)
+  opts = opts or {}
+  if opts.repo_root and opts.repo_root ~= '' then
+    fix_state.repo_root = opts.repo_root
+  end
+  if opts.exit_info_file and opts.exit_info_file ~= '' then
+    fix_state.exit_info_file = opts.exit_info_file
+  end
+  fix_state.all_done = false
+  if not fix_state.vim_leave_registered then
+    fix_state.vim_leave_registered = true
+    local aug = vim.api.nvim_create_augroup('MajiangBugPullExitHook', { clear = true })
+    vim.api.nvim_create_autocmd('VimLeavePre', {
+      group = aug,
+      callback = function()
+        pcall(M.write_exit_info)
+        pcall(M.release_lock)
+      end,
+    })
+  end
 end
 
 local function conv_store_path(dir)
@@ -461,15 +531,23 @@ local function fetch_prompt_text(scope_parts, name)
     return fix_state.hooks.get_prompt_fn(scope_parts, name)
   end
   local script = vim.fs.joinpath(fix_state.repo_root, 'scripts', 'prompt-manager.mjs')
-  local cmd = { 'node', script }
-  for _, p in ipairs(scope_parts) do
-    table.insert(cmd, p)
+  local candidates = { scope_parts }
+  if #scope_parts == 2 and scope_parts[1] == 'bug' and scope_parts[2] == 'pull' then
+    table.insert(candidates, { 'bug', 'fix' })
+  elseif #scope_parts == 2 and scope_parts[1] == 'bug' and scope_parts[2] == 'fix' then
+    candidates = { { 'bug', 'pull' }, { 'bug', 'fix' } }
   end
-  table.insert(cmd, 'get')
-  table.insert(cmd, name)
-  local obj = vim.system(cmd, { text = true }):wait()
-  if obj.code == 0 and obj.stdout and obj.stdout ~= '' then
-    return obj.stdout
+  for _, parts in ipairs(candidates) do
+    local cmd = { 'node', script }
+    for _, p in ipairs(parts) do
+      table.insert(cmd, p)
+    end
+    table.insert(cmd, 'get')
+    table.insert(cmd, name)
+    local obj = vim.system(cmd, { text = true }):wait()
+    if obj.code == 0 and obj.stdout and obj.stdout ~= '' then
+      return obj.stdout
+    end
   end
   return ''
 end
@@ -768,16 +846,63 @@ end
 -- Dynamic `agy models` Loader & Floating Model Picker (Default Pre-Selected)
 -- ==========================
 function M.read_default_agy_model(settings_path)
-  local sp = settings_path or vim.fs.joinpath(vim.fn.expand('~'), '.gemini', 'antigravity-cli', 'settings.json')
+  local sp = settings_path or vim.env.MAJIANG_AGY_SETTINGS_PATH or vim.fs.joinpath(vim.fn.expand('~'), '.gemini', 'antigravity-cli', 'settings.json')
   local raw = read_file(sp)
   if not raw or raw == '' then
-    return ''
+    return '', ''
   end
   local ok, dec = pcall(vim.json.decode, raw)
   if ok and type(dec) == 'table' and type(dec.model) == 'string' then
-    return vim.trim(dec.model)
+    local name = vim.trim(dec.model)
+    if name == '' then
+      return '', ''
+    end
+    local full = name
+    if type(dec.orchestrator) == 'table' then
+      local parts = {}
+      if type(dec.orchestrator.planner) == 'string' and vim.trim(dec.orchestrator.planner) ~= '' then
+        table.insert(parts, '规划: ' .. vim.trim(dec.orchestrator.planner))
+      end
+      if type(dec.orchestrator.executor) == 'string' and vim.trim(dec.orchestrator.executor) ~= '' then
+        table.insert(parts, '执行: ' .. vim.trim(dec.orchestrator.executor))
+      end
+      if #parts > 0 then
+        full = name .. '（' .. table.concat(parts, ' / ') .. '）'
+      end
+    end
+    return name, full
   end
-  return ''
+  return '', ''
+end
+
+function M.format_model_display(model_id, settings_path)
+  if model_id and model_id ~= '' and model_id ~= '<default>' then
+    return tostring(model_id)
+  end
+  local short_name, full_desc = M.read_default_agy_model(settings_path)
+  if full_desc ~= '' then
+    return '默认模型 · ' .. full_desc
+  end
+  if short_name ~= '' then
+    return '默认模型 · ' .. short_name
+  end
+  return '默认模型（跟随 agy 配置）'
+end
+
+function M.format_runner_header_preview(info)
+  info = info or {}
+  local conv_id = info.conversation_id
+  local conv_text = (conv_id and conv_id ~= '' and conv_id ~= '<new>') and ('复用会话 ' .. tostring(conv_id)) or '新建会话 (<new>)'
+  local model_text = M.format_model_display(info.model, info.settings_path)
+  return {
+    '═══════════════════════════════════════════════════════════',
+    ' 🤖 [majiang bug pull] 启动 agy 无头执行：' .. tostring(info.title or 'AI 任务'),
+    ' 工作目录 : ' .. tostring(info.cwd or fix_state.repo_root or ''),
+    ' 会话模式 : ' .. conv_text,
+    ' 指定模型 : ' .. model_text,
+    ' 交互提示 : Ctrl+C 打断并弹出悬浮提示词窗（输入 /model 回车切模型）',
+    '═══════════════════════════════════════════════════════════',
+  }
 end
 
 function M.parse_agy_models_output(raw_text)
@@ -806,8 +931,11 @@ end
 function M.fetch_available_models(opts)
   opts = opts or {}
   local default_name = opts.default_model_name
+  local default_full = ''
   if default_name == nil then
-    default_name = M.read_default_agy_model(opts.settings_path)
+    default_name, default_full = M.read_default_agy_model(opts.settings_path)
+  else
+    default_full = default_name
   end
 
   local raw_models = nil
@@ -833,7 +961,7 @@ function M.fetch_available_models(opts)
     {
       id = '<default>',
       is_default = true,
-      label = default_name ~= '' and ('默认模型 · ' .. default_name) or '默认模型（跟随 agy 配置）',
+      label = default_full ~= '' and ('默认模型 · ' .. default_full) or '默认模型（跟随 agy 配置）',
       short_label = default_name ~= '' and ('默认(' .. default_name .. ')') or '默认模型',
     },
   }
@@ -946,105 +1074,520 @@ function M.open_model_picker(opts)
 end
 
 -- ==========================
--- Terminal Execution Wrapper (`:term` with Auto-Close & Transition)
+-- Failure Persistence & Floating Interrupt Prompt (`Ctrl+C` + `/model` Model Switch)
 -- ==========================
-local function run_in_term(cmd_list, title, on_done)
+function M.append_failure_reason_to_prompt(filepath, reason_text)
+  if not filepath or filepath == '' then
+    return nil
+  end
+  local existing = read_file(filepath) or ''
+  local clean_reason = vim.trim(tostring(reason_text or '未知错误')):gsub('\r\n', '\n')
+  if clean_reason == '' then
+    clean_reason = '执行失败（无具体错误详情）'
+  end
+  local entry = string.format('> ❌ 执行失败（%s）：%s', os.date('%Y-%m-%d %H:%M:%S'), clean_reason)
+  local trimmed = vim.trim(existing)
+  local next_text = (trimmed ~= '' and (trimmed .. '\n\n') or '') .. entry .. '\n'
+  write_file(filepath, next_text)
+  return next_text
+end
+
+local function extract_term_tail(bufnr, max_lines)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return ''
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local non_empty = {}
+  for i = #lines, 1, -1 do
+    local s = vim.trim(lines[i] or ''):gsub('\27%[[0-9;]*[A-Za-z]', '')
+    if s ~= '' and not s:match('^%[Process exited') then
+      table.insert(non_empty, 1, s)
+      if #non_empty >= (max_lines or 4) then
+        break
+      end
+    end
+  end
+  return table.concat(non_empty, ' | ')
+end
+
+local function read_out_json_safe(out_json)
+  if not out_json or out_json == '' then
+    return nil
+  end
+  local raw = read_file(out_json)
+  if not raw or raw == '' then
+    return nil
+  end
+  local pok, dec = pcall(vim.json.decode, raw)
+  if pok and type(dec) == 'table' then
+    return dec
+  end
+  return nil
+end
+
+function M.open_interrupt_prompt_float(ctx)
+  ctx = ctx or {}
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = 'wipe'
+  vim.bo[buf].filetype = 'majiang_bug_interrupt_prompt'
+  vim.bo[buf].modifiable = true
+  vim.bo[buf].readonly = false
+  vim.bo[buf].swapfile = false
+
+  local w = math.max(58, math.floor(vim.o.columns * 0.72))
+  local h = math.max(8, math.min(14, math.floor(vim.o.lines * 0.34)))
+  local row = math.max(2, vim.o.lines - h - 4)
+  local col = math.max(2, math.floor((vim.o.columns - w) / 2))
+
+  local function current_title()
+    local m_disp = M.format_model_display(ctx.get_model and ctx.get_model() or ctx.model)
+    return string.format(' ⏸ 已打断 agy（%s）| 输入提示词或 /model 切模型 · [Ctrl+Enter]发送 · Normal按[c]取消 ', m_disp)
+  end
+
+  local win = vim.api.nvim_open_win(buf, true, {
+    relative = 'editor',
+    row = row,
+    col = col,
+    width = w,
+    height = h,
+    style = 'minimal',
+    border = 'rounded',
+    title = current_title(),
+    title_pos = 'center',
+  })
+  vim.wo[win].wrap = true
+
+  local function close_float()
+    if vim.api.nvim_win_is_valid(win) then
+      pcall(vim.api.nvim_win_close, win, true)
+    end
+  end
+
+  local function open_model_switch()
+    local cur_m = (ctx.get_model and ctx.get_model()) or ctx.model or '<default>'
+    M.open_model_picker({
+      title = '切换当前 agy 执行模型',
+      selected_model = cur_m,
+      on_select = function(picked_model)
+        if ctx.on_model_selected then
+          ctx.on_model_selected(picked_model)
+        else
+          ctx.model = picked_model.id
+        end
+        local header_lines = M.format_runner_header_preview({
+          title = ctx.title,
+          cwd = fix_state.repo_root,
+          conversation_id = (ctx.get_conv_id and ctx.get_conv_id()) or ctx.conversation_id,
+          model = picked_model.id,
+        })
+        ctx.last_header_lines = header_lines
+        if ctx.on_header_reprinted then
+          ctx.on_header_reprinted(header_lines, picked_model)
+        end
+        -- Also display refreshed header immediately inside/below the output area & notify
+        if ctx.term_buf and vim.api.nvim_buf_is_valid(ctx.term_buf) then
+          local chan = vim.b[ctx.term_buf].terminal_job_id
+          if type(chan) == 'number' and chan > 0 then
+            pcall(vim.api.nvim_chan_send, chan, '\r\n' .. table.concat(header_lines, '\r\n') .. '\r\n')
+          end
+        end
+        vim.notify('[majiang bug pull] 已切换模型并刷新信息头：' .. M.format_model_display(picked_model.id), vim.log.levels.INFO)
+        if vim.api.nvim_buf_is_valid(buf) then
+          vim.api.nvim_buf_set_lines(buf, 0, -1, false, { '' })
+        end
+        if vim.api.nvim_win_is_valid(win) then
+          pcall(vim.api.nvim_win_set_config, win, { title = current_title(), title_pos = 'center' })
+          pcall(vim.api.nvim_set_current_win, win)
+          pcall(vim.api.nvim_win_set_cursor, win, { 1, 0 })
+        end
+      end,
+      on_cancel = function()
+        if vim.api.nvim_win_is_valid(win) then
+          pcall(vim.api.nvim_set_current_win, win)
+        end
+      end,
+    })
+  end
+
+  local function send_prompt()
+    if vim.fn.mode():sub(1, 1) == 'i' then
+      vim.cmd('stopinsert')
+    end
+    local raw_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local text = vim.trim(table.concat(raw_lines, '\n'))
+    if text:lower() == '/model' then
+      open_model_switch()
+      return
+    end
+    close_float()
+    if ctx.on_send then
+      ctx.on_send(text)
+    end
+  end
+
+  local function cancel_float()
+    if vim.fn.mode():sub(1, 1) == 'i' then
+      vim.cmd('stopinsert')
+    end
+    close_float()
+    if ctx.on_cancel then
+      ctx.on_cancel()
+    end
+  end
+
+  -- `c` in Normal mode cancels the floating sub-window
+  vim.keymap.set('n', 'c', cancel_float, { buffer = buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 取消发送提示词' })
+  vim.keymap.set('n', '<Esc>', cancel_float, { buffer = buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 取消发送提示词' })
+
+  -- `<C-CR>` (and `<leader><CR>` backup) sends the prompt in Normal or Insert mode
+  vim.keymap.set({ 'n', 'i' }, '<C-CR>', send_prompt, { buffer = buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 发送提示词继续执行' })
+  vim.keymap.set({ 'n', 'i' }, '<leader><CR>', send_prompt, { buffer = buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 发送提示词继续执行（备用键）' })
+
+  -- Typing `/model` and pressing `<CR>` immediately enters Model Selection page!
+  vim.keymap.set('n', '<CR>', function()
+    local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'))
+    if text:lower() == '/model' then
+      open_model_switch()
+    end
+  end, { buffer = buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 输入 /model 回车切换模型' })
+
+  vim.keymap.set('i', '<CR>', function()
+    local text = vim.trim(table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), '\n'))
+    if text:lower() == '/model' then
+      vim.schedule(function()
+        if vim.fn.mode():sub(1, 1) == 'i' then
+          vim.cmd('stopinsert')
+        end
+        open_model_switch()
+      end)
+      return ''
+    end
+    return '<CR>'
+  end, { buffer = buf, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Pull: 输入 /model 回车切换模型' })
+
+  return { buf = buf, win = win, open_model_switch = open_model_switch }
+end
+
+-- ==========================
+-- Terminal Execution Wrapper (`:term` with `bufhidden=hide` Background Survival & `Ctrl+C` Interrupt)
+-- ==========================
+local function run_in_term(cmd_list, title, on_done, term_opts)
+  term_opts = term_opts or {}
   if fix_state.hooks.run_term_fn then
-    fix_state.hooks.run_term_fn(cmd_list, title, on_done)
+    fix_state.hooks.run_term_fn(cmd_list, title, on_done, term_opts)
     return
   end
   vim.cmd('enew')
   local term_buf = vim.api.nvim_get_current_buf()
-  vim.bo[term_buf].bufhidden = 'wipe'
+  -- Bug #77: Keep terminal alive in background (`bufhidden = 'hide'`) when user switches directories or buffers!
+  vim.bo[term_buf].bufhidden = 'hide'
+  vim.bo[term_buf].buflisted = true
   vim.bo[term_buf].swapfile = false
-  vim.wo.statusline = ' [majiang bug fix · ' .. tostring(title or '执行中') .. '] 实时日志输出中... '
+  vim.wo.statusline = ' [majiang bug pull · ' .. tostring(title or '执行中') .. '] 实时日志中（可自由切目录 · Ctrl+C 打断发指令或切模型） '
 
-  vim.fn.termopen(cmd_list, {
+  local ctx = {
+    term_buf = term_buf,
+    job_id = nil,
+    title = title,
+    cmd_list = cmd_list,
+    term_opts = term_opts,
+    interrupted_by_user = false,
+    restarting = false,
+    completed_notified = false,
+    last_header_lines = nil,
+  }
+  fix_state.active_term_ctx = ctx
+
+  local function finish_fail_return(exit_code, tail_txt)
+    if ctx.completed_notified then
+      return
+    end
+    ctx.completed_notified = true
+    if vim.api.nvim_buf_is_valid(term_buf) then
+      pcall(vim.api.nvim_buf_delete, term_buf, { force = true })
+    end
+    if fix_state.active_term_ctx == ctx then
+      fix_state.active_term_ctx = nil
+    end
+    if on_done then
+      on_done(false, exit_code, tail_txt)
+    end
+  end
+
+  local function trigger_ctrl_c_interrupt()
+    if vim.fn.mode():sub(1, 1) == 't' or vim.fn.mode():sub(1, 1) == 'i' then
+      pcall(vim.cmd, 'stopinsert')
+    end
+    ctx.interrupted_by_user = true
+    if type(ctx.job_id) == 'number' and ctx.job_id > 0 then
+      pcall(vim.fn.jobstop, ctx.job_id)
+    end
+    if term_opts.on_interrupt_open then
+      term_opts.on_interrupt_open(ctx, function(new_text)
+        ctx.restarting = true
+        if vim.api.nvim_buf_is_valid(term_buf) then
+          pcall(vim.api.nvim_buf_delete, term_buf, { force = true })
+        end
+        if fix_state.active_term_ctx == ctx then
+          fix_state.active_term_ctx = nil
+        end
+        if term_opts.on_interrupt_send then
+          term_opts.on_interrupt_send(new_text, ctx)
+        end
+      end, function()
+        if vim.api.nvim_buf_is_valid(term_buf) then
+          local wins = vim.fn.win_findbuf(term_buf)
+          if wins and wins[1] and vim.api.nvim_win_is_valid(wins[1]) then
+            pcall(vim.api.nvim_set_current_win, wins[1])
+            vim.wo[wins[1]].statusline = ' [majiang bug pull · 已打断暂停] 按 Ctrl+C 再次打开悬浮输入框，按 q 返回提示词页 '
+          end
+          vim.keymap.set('n', 'q', function()
+            finish_fail_return(130, '用户按 Ctrl+C 手动打断执行')
+          end, { buffer = term_buf, noremap = true, silent = true })
+        end
+      end)
+    end
+  end
+
+  if term_opts.enable_ctrl_c_interrupt then
+    vim.keymap.set('n', '<C-c>', trigger_ctrl_c_interrupt, { buffer = term_buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 打断 agy 并弹出悬浮输入框' })
+    vim.keymap.set('t', '<C-c>', function()
+      vim.schedule(trigger_ctrl_c_interrupt)
+    end, { buffer = term_buf, noremap = true, silent = true, desc = 'Majiang Bug Pull: 打断 agy 并弹出悬浮输入框' })
+  end
+
+  ctx.job_id = vim.fn.termopen(cmd_list, {
     cwd = fix_state.repo_root,
     on_exit = function(_, exit_code)
       vim.schedule(function()
+        if ctx.interrupted_by_user or ctx.restarting then
+          return
+        end
         if exit_code == 0 then
+          ctx.completed_notified = true
           if vim.api.nvim_buf_is_valid(term_buf) then
             pcall(vim.api.nvim_buf_delete, term_buf, { force = true })
           end
+          if fix_state.active_term_ctx == ctx then
+            fix_state.active_term_ctx = nil
+          end
           if on_done then
-            on_done(true, exit_code)
+            on_done(true, exit_code, '')
           end
         else
-          vim.notify(string.format('[majiang bug fix] %s 执行失败（退出码 %d），请查看终端日志（按 q 退出日志页）', tostring(title), exit_code), vim.log.levels.ERROR)
-          if vim.api.nvim_buf_is_valid(term_buf) then
-            vim.keymap.set('n', 'q', function()
-              pcall(vim.api.nvim_buf_delete, term_buf, { force = true })
-              if on_done then
-                on_done(false, exit_code)
-              end
-            end, { buffer = term_buf, noremap = true, silent = true })
-          elseif on_done then
-            on_done(false, exit_code)
+          local tail_txt = extract_term_tail(term_buf, 4)
+          if term_opts.on_failure_persist then
+            pcall(term_opts.on_failure_persist, exit_code, tail_txt)
           end
+          local visible_wins = vim.api.nvim_buf_is_valid(term_buf) and vim.fn.win_findbuf(term_buf) or {}
+          if #visible_wins == 0 then
+            vim.notify(string.format('[majiang bug pull] %s 执行失败（退出码 %d），已将失败原因追加至提示词页最末尾', tostring(title), exit_code), vim.log.levels.ERROR)
+            finish_fail_return(exit_code, tail_txt)
+            return
+          end
+          vim.notify(string.format('[majiang bug pull] %s 执行失败（退出码 %d），已将失败原因追加至提示词页末尾（按 q 返回提示词页）', tostring(title), exit_code), vim.log.levels.ERROR)
+          vim.keymap.set('n', 'q', function()
+            finish_fail_return(exit_code, tail_txt)
+          end, { buffer = term_buf, noremap = true, silent = true })
         end
       end)
     end,
   })
   -- Scroll to bottom smoothly
-  vim.cmd('normal! G')
+  pcall(vim.cmd, 'normal! G')
+  return ctx
+end
+
+local function build_failure_reason_text(res, exit_code, term_tail)
+  local parts = {}
+  if res and type(res.error) == 'string' and vim.trim(res.error) ~= '' then
+    table.insert(parts, vim.trim(res.error))
+  end
+  if res and type(res.status) == 'string' and res.status ~= '' and res.status ~= 'UNKNOWN' and res.status ~= 'SUCCESS' then
+    table.insert(parts, 'status=' .. res.status)
+  end
+  if exit_code ~= nil and tonumber(exit_code) ~= 0 then
+    table.insert(parts, 'exitCode=' .. tostring(exit_code))
+  end
+  if #parts == 0 and type(term_tail) == 'string' and vim.trim(term_tail) ~= '' then
+    table.insert(parts, vim.trim(term_tail))
+  end
+  if #parts == 0 then
+    table.insert(parts, 'agy 执行未返回成功结果')
+  end
+  return table.concat(parts, ' · ')
 end
 
 local function run_agy_task(mb, params, cb)
   local rt = mb._get_runtime()
   local runner = vim.fs.joinpath(fix_state.repo_root, 'scripts', 'agy-headless-runner.mjs')
-  local cmd = {
-    'node',
-    runner,
-    '--prompt-file',
-    params.prompt_file,
-    '--out-json',
-    params.out_json,
-    '--cwd',
-    fix_state.repo_root,
-    '--title',
-    params.title or 'AI 任务',
-  }
-  if params.conversation_id and params.conversation_id ~= '' and params.conversation_id ~= '<new>' then
-    table.insert(cmd, '--conversation')
-    table.insert(cmd, params.conversation_id)
-  end
-  if params.model and params.model ~= '' and params.model ~= '<default>' then
-    table.insert(cmd, '--model')
-    table.insert(cmd, params.model)
+  local active_conv = params.conversation_id
+  local active_model = params.model or '<default>'
+  local active_prompt_file = params.prompt_file
+  local active_out_json = params.out_json
+  local failure_persisted = false
+
+  local function persist_failure_once(exit_code, term_tail)
+    if failure_persisted or not params.failure_prompt_file then
+      return nil
+    end
+    failure_persisted = true
+    local parsed = read_out_json_safe(active_out_json)
+    local reason = build_failure_reason_text(parsed, exit_code, term_tail)
+    M.append_failure_reason_to_prompt(params.failure_prompt_file, reason)
+    return reason
   end
 
-  run_in_term(cmd, params.title or 'agy 执行中', function(ok, exit_code)
-    if not ok then
+  local function launch_with(prompt_path, out_path, conv_id, model_id)
+    active_prompt_file = prompt_path
+    active_out_json = out_path
+    active_conv = conv_id
+    active_model = model_id or '<default>'
+    failure_persisted = false
+
+    local cmd = {
+      'node',
+      runner,
+      '--prompt-file',
+      active_prompt_file,
+      '--out-json',
+      active_out_json,
+      '--cwd',
+      fix_state.repo_root,
+      '--title',
+      params.title or 'AI 任务',
+    }
+    if active_conv and active_conv ~= '' and active_conv ~= '<new>' then
+      table.insert(cmd, '--conversation')
+      table.insert(cmd, active_conv)
+    end
+    if active_model and active_model ~= '' and active_model ~= '<default>' then
+      table.insert(cmd, '--model')
+      table.insert(cmd, active_model)
+    end
+
+    local term_opts = {
+      enable_ctrl_c_interrupt = true,
+      on_failure_persist = function(exit_code, term_tail)
+        persist_failure_once(exit_code, term_tail)
+      end,
+      on_interrupt_open = function(ctx, on_send_cb, on_cancel_cb)
+        -- Pick up any conversationId already emitted during `init`
+        local snap = read_out_json_safe(active_out_json)
+        if snap and snap.conversationId and snap.conversationId ~= '' then
+          active_conv = snap.conversationId
+          if params.set_last_analysis then
+            fix_state.analysis_conv_id = active_conv
+          end
+          if params.set_last_fix then
+            fix_state.fix_conv_id = active_conv
+          end
+          M.write_exit_info()
+        end
+        M.open_interrupt_prompt_float({
+          term_buf = ctx.term_buf,
+          title = params.title,
+          model = active_model,
+          conversation_id = active_conv,
+          get_model = function()
+            return active_model
+          end,
+          get_conv_id = function()
+            return active_conv
+          end,
+          on_model_selected = function(picked_model)
+            active_model = picked_model.id
+            local lbl = picked_model.short_label or picked_model.label
+            if params.kind == 'analysis' then
+              fix_state.analysis_model = picked_model.id
+              fix_state.analysis_model_label = lbl
+            else
+              fix_state.fix_model = picked_model.id
+              fix_state.fix_model_label = lbl
+            end
+          end,
+          on_send = function(user_text)
+            on_send_cb(user_text)
+          end,
+          on_cancel = on_cancel_cb,
+        })
+      end,
+      on_interrupt_send = function(user_text)
+        fix_state.interrupt_round = (fix_state.interrupt_round or 0) + 1
+        local r = fix_state.interrupt_round
+        local next_pfile = vim.fs.joinpath(fix_state.session_dir, string.format('interrupt_%d_prompt.md', r))
+        local next_ofile = vim.fs.joinpath(fix_state.session_dir, string.format('interrupt_%d_result.json', r))
+        local has_conv = active_conv and active_conv ~= '' and active_conv ~= '<new>'
+        local next_prompt = ''
+        if has_conv then
+          next_prompt = (user_text ~= '' and user_text)
+            or '请继续完成刚才中断的当前任务，严格按原要求与格式输出完整结果。'
+        else
+          local orig_prompt = read_file(active_prompt_file) or ''
+          if user_text ~= '' then
+            next_prompt = orig_prompt .. '\n\n---\n用户补充要求：\n' .. user_text
+          else
+            next_prompt = orig_prompt
+          end
+        end
+        write_file(next_pfile, next_prompt .. '\n')
+        launch_with(next_pfile, next_ofile, active_conv, active_model)
+      end,
+    }
+
+    run_in_term(cmd, params.title or 'agy 执行中', function(ok, exit_code, term_tail)
+      local res = read_out_json_safe(active_out_json)
+      if not ok then
+        local reason = persist_failure_once(exit_code, term_tail) or build_failure_reason_text(res, exit_code, term_tail)
+        local fail_res = res or {}
+        fail_res.ok = false
+        fail_res.exit_code = exit_code
+        fail_res.error = reason
+        fail_res.term_tail = term_tail
+        if fail_res.conversationId and fail_res.conversationId ~= '' then
+          if params.set_last_analysis then
+            fix_state.analysis_conv_id = fail_res.conversationId
+          end
+          if params.set_last_fix then
+            fix_state.fix_conv_id = fail_res.conversationId
+          end
+          M.write_exit_info()
+        end
+        if cb then
+          cb(fail_res)
+        end
+        return
+      end
+      res = res or { ok = false, error = '无法读取 agy 输出结果' }
+      if not res.ok then
+        local reason = persist_failure_once(exit_code, term_tail) or build_failure_reason_text(res, exit_code, term_tail)
+        res.error = reason
+      end
+      if res.conversationId and res.conversationId ~= '' then
+        M.upsert_conversation(rt.dir, {
+          id = res.conversationId,
+          kind = params.kind or 'analysis',
+          brief = params.brief,
+          detail = params.detail,
+          last_output = res.response or '',
+          set_last_analysis = params.set_last_analysis,
+          set_last_fix = params.set_last_fix,
+        })
+        if params.set_last_analysis then
+          fix_state.analysis_conv_id = res.conversationId
+        end
+        if params.set_last_fix then
+          fix_state.fix_conv_id = res.conversationId
+        end
+        M.write_exit_info()
+      end
       if cb then
-        cb({ ok = false, exit_code = exit_code })
+        cb(res)
       end
-      return
-    end
-    local raw = read_file(params.out_json)
-    local res = nil
-    if raw and raw ~= '' then
-      local pok, dec = pcall(vim.json.decode, raw)
-      if pok and type(dec) == 'table' then
-        res = dec
-      end
-    end
-    res = res or { ok = false, error = '无法读取 agy 输出结果' }
-    if res.conversationId and res.conversationId ~= '' then
-      M.upsert_conversation(rt.dir, {
-        id = res.conversationId,
-        kind = params.kind or 'analysis',
-        brief = params.brief,
-        detail = params.detail,
-        last_output = res.response or '',
-        set_last_analysis = params.set_last_analysis,
-        set_last_fix = params.set_last_fix,
-      })
-    end
-    if cb then
-      cb(res)
-    end
-  end)
+    end, term_opts)
+  end
+
+  launch_with(active_prompt_file, active_out_json, active_conv, active_model)
 end
 
 -- ==========================
@@ -1214,6 +1757,13 @@ local function open_editable_step_buffer(filepath, status_hint, on_ctrl_enter, a
   local existing_buf = vim.fn.bufnr(filepath)
   if existing_buf and existing_buf > 0 and vim.api.nvim_buf_is_valid(existing_buf) then
     vim.b[existing_buf].majiang_fix_ro_prefix = nil
+    vim.b[existing_buf].majiang_plan_lock_enabled = false
+    vim.b[existing_buf].majiang_plan_active_idx = nil
+    vim.b[existing_buf].majiang_plan_ro_prefix = nil
+    vim.b[existing_buf].majiang_plan_ro_suffix = nil
+    pcall(vim.api.nvim_del_augroup_by_name, 'MajiangBugFixRoTop_' .. tostring(existing_buf))
+    pcall(vim.api.nvim_del_augroup_by_name, 'MajiangBugPlanLock_' .. tostring(existing_buf))
+    pcall(vim.api.nvim_buf_clear_namespace, existing_buf, PLAN_HL_NS, 0, -1)
   end
   vim.cmd('edit! ' .. vim.fn.fnameescape(filepath))
   local bufnr = vim.api.nvim_get_current_buf()
@@ -1288,7 +1838,7 @@ local function build_selected_bugs_summary(mb, selected_ids)
   local ro_end_row = #lines
   table.insert(lines, '')
 
-  local default_prompt = fetch_prompt_text({ 'bug', 'fix' }, 'analysis-bug')
+  local default_prompt = fetch_prompt_text({ 'bug', 'pull' }, 'analysis-bug')
   if default_prompt ~= '' then
     table.insert(lines, default_prompt)
   else
@@ -1297,9 +1847,303 @@ local function build_selected_bugs_summary(mb, selected_ids)
   return table.concat(lines, '\n') .. '\n', ro_end_row
 end
 
+-- ==========================
+-- Per-PLAN Active-Only Editing Guard & Soft Non-Glaring Highlight
+-- ==========================
+local function setup_plan_highlights()
+  local is_light = (vim.o.background == 'light')
+  vim.api.nvim_set_hl(0, 'MajiangBugActivePlanBg', {
+    bg = is_light and '#eaedf2' or '#252b37',
+    ctermbg = is_light and 'LightGray' or 'DarkGray',
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugInactivePlanFg', {
+    fg = is_light and '#9ca3af' or '#64748b',
+    ctermfg = 'Gray',
+  })
+end
+
+function M.compute_plan_line_ranges(lines)
+  if type(lines) == 'string' then
+    lines = vim.split(lines:gsub('\r\n', '\n'), '\n', { plain = true })
+  end
+  local starts = {}
+  for i, l in ipairs(lines) do
+    local pnum = l:match('^#%s+PLAN%s+(%d+)')
+    if pnum then
+      table.insert(starts, { index = tonumber(pnum) or (#starts + 1), start_row = i })
+    end
+  end
+  local ranges = {}
+  if #starts == 0 then
+    table.insert(ranges, { index = 1, start_row = 1, end_row = math.max(1, #lines) })
+    return ranges
+  end
+  for i, s in ipairs(starts) do
+    local next_s = starts[i + 1]
+    local end_row = next_s and (next_s.start_row - 1) or #lines
+    -- Trim trailing blank separator lines right before next `# PLAN` out of active highlight/edit end if followed by another plan
+    if next_s then
+      while end_row > s.start_row and vim.trim(lines[end_row] or '') == '' do
+        end_row = end_row - 1
+      end
+    end
+    table.insert(ranges, {
+      index = s.index,
+      start_row = s.start_row,
+      end_row = math.max(s.start_row, end_row),
+    })
+  end
+  return ranges
+end
+
+local function apply_active_plan_highlights(bufnr, start_row, end_row)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
+  setup_plan_highlights()
+  vim.api.nvim_buf_clear_namespace(bufnr, PLAN_HL_NS, 0, -1)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  for r = 1, #lines do
+    local row0 = r - 1
+    if r >= start_row and r <= end_row then
+      vim.api.nvim_buf_set_extmark(bufnr, PLAN_HL_NS, row0, 0, {
+        line_hl_group = 'MajiangBugActivePlanBg',
+        priority = 90,
+      })
+    else
+      vim.api.nvim_buf_set_extmark(bufnr, PLAN_HL_NS, row0, 0, {
+        end_col = #(lines[r] or ''),
+        hl_group = 'MajiangBugInactivePlanFg',
+        priority = 110,
+      })
+    end
+  end
+end
+
+local function protect_active_plan_only(bufnr, active_plan_idx, total_plans)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return 1, 1
+  end
+  local all_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local ranges = M.compute_plan_line_ranges(all_lines)
+  local rng = ranges[active_plan_idx] or ranges[1]
+  local start_row = rng.start_row
+  local end_row = rng.end_row
+
+  local ro_prefix = {}
+  for i = 1, start_row - 1 do
+    table.insert(ro_prefix, all_lines[i])
+  end
+  local ro_suffix = {}
+  for i = end_row + 1, #all_lines do
+    table.insert(ro_suffix, all_lines[i])
+  end
+  vim.b[bufnr].majiang_plan_lock_enabled = true
+  vim.b[bufnr].majiang_plan_ro_prefix = ro_prefix
+  vim.b[bufnr].majiang_plan_ro_suffix = ro_suffix
+  vim.b[bufnr].majiang_plan_active_idx = active_plan_idx
+
+  local guard_active = false
+  local notice = string.format(
+    '[majiang bug pull] 当前轮到 PLAN %d/%d，仅浅色高亮区域可编辑，其余 PLAN 已锁定只读',
+    active_plan_idx,
+    math.max(active_plan_idx, total_plans or #ranges)
+  )
+
+  local function get_bounds()
+    local pref = vim.b[bufnr].majiang_plan_ro_prefix or {}
+    local suff = vim.b[bufnr].majiang_plan_ro_suffix or {}
+    local total = vim.api.nvim_buf_line_count(bufnr)
+    local min_r = #pref + 1
+    local max_r = math.max(min_r, total - #suff)
+    return min_r, max_r
+  end
+
+  local function warn_ro()
+    pcall(vim.api.nvim_echo, { { notice, 'WarningMsg' } }, false, {})
+  end
+
+  local ro_normal_keys = {
+    'x', 'X', 'd', 'D', 'dd', 'c', 'C', 'cc', 's', 'S',
+    'r', 'R', 'p', 'P', 'J', 'gJ', '~', 'g~', 'gu', 'gU', '<Del>', '<BS>',
+  }
+  for _, k in ipairs(ro_normal_keys) do
+    vim.keymap.set('n', k, function()
+      if not vim.b[bufnr].majiang_plan_lock_enabled then
+        return k
+      end
+      local row = vim.api.nvim_win_get_cursor(0)[1]
+      local min_r, max_r = get_bounds()
+      if row < min_r or row > max_r then
+        warn_ro()
+        return ''
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true, desc = 'Majiang Bug Pull: 仅允许修改当前轮次 PLAN' })
+  end
+
+  vim.keymap.set('n', 'O', function()
+    if not vim.b[bufnr].majiang_plan_lock_enabled then
+      return 'O'
+    end
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local min_r, max_r = get_bounds()
+    if row <= min_r or row > max_r then
+      warn_ro()
+      return ''
+    end
+    return 'O'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true })
+
+  vim.keymap.set('n', 'o', function()
+    if not vim.b[bufnr].majiang_plan_lock_enabled then
+      return 'o'
+    end
+    local row = vim.api.nvim_win_get_cursor(0)[1]
+    local min_r, max_r = get_bounds()
+    if row < min_r or row > max_r then
+      warn_ro()
+      return ''
+    end
+    return 'o'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true })
+
+  local ro_visual_keys = { 'd', 'D', 'x', 'X', 'c', 'C', 's', 'S', 'p', 'P', 'r', 'R', 'J', 'gJ', '~', 'u', 'U', '<Del>', '<BS>' }
+  for _, k in ipairs(ro_visual_keys) do
+    vim.keymap.set('x', k, function()
+      if not vim.b[bufnr].majiang_plan_lock_enabled then
+        return k
+      end
+      local a, b = vim.fn.line('v'), vim.fn.line('.')
+      local lo, hi = math.min(a, b), math.max(a, b)
+      local min_r, max_r = get_bounds()
+      if lo < min_r or hi > max_r then
+        warn_ro()
+        return '<Esc>'
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true })
+  end
+
+  for _, k in ipairs({ '<BS>', '<C-h>', '<C-w>', '<C-u>' }) do
+    vim.keymap.set('i', k, function()
+      if not vim.b[bufnr].majiang_plan_lock_enabled then
+        return k
+      end
+      local cur = vim.api.nvim_win_get_cursor(0)
+      local min_r, max_r = get_bounds()
+      if cur[1] < min_r or cur[1] > max_r or (cur[1] == min_r and cur[2] == 0) then
+        return ''
+      end
+      return k
+    end, { buffer = bufnr, expr = true, noremap = true, silent = true })
+  end
+
+  vim.keymap.set('i', '<Del>', function()
+    if not vim.b[bufnr].majiang_plan_lock_enabled then
+      return '<Del>'
+    end
+    local cur = vim.api.nvim_win_get_cursor(0)
+    local min_r, max_r = get_bounds()
+    local line_len = #(vim.api.nvim_buf_get_lines(bufnr, cur[1] - 1, cur[1], false)[1] or '')
+    if cur[1] < min_r or cur[1] > max_r or (cur[1] == max_r and cur[2] >= line_len) then
+      return ''
+    end
+    return '<Del>'
+  end, { buffer = bufnr, expr = true, noremap = true, silent = true })
+
+  local aug = vim.api.nvim_create_augroup('MajiangBugPlanLock_' .. tostring(bufnr), { clear = true })
+  vim.api.nvim_create_autocmd('InsertEnter', {
+    group = aug,
+    buffer = bufnr,
+    callback = function()
+      if guard_active or not vim.b[bufnr].majiang_plan_lock_enabled then
+        return
+      end
+      local min_r, max_r = get_bounds()
+      local cur = vim.api.nvim_win_get_cursor(0)
+      if cur[1] < min_r then
+        pcall(vim.api.nvim_win_set_cursor, 0, { min_r, 0 })
+      elseif cur[1] > max_r then
+        pcall(vim.api.nvim_win_set_cursor, 0, { max_r, 0 })
+      end
+    end,
+  })
+
+  vim.api.nvim_create_autocmd({ 'TextChanged', 'TextChangedI' }, {
+    group = aug,
+    buffer = bufnr,
+    callback = function()
+      if guard_active or not vim.b[bufnr].majiang_plan_lock_enabled then
+        return
+      end
+      local pref = vim.b[bufnr].majiang_plan_ro_prefix or {}
+      local suff = vim.b[bufnr].majiang_plan_ro_suffix or {}
+      local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+      local corrupted = (#lines < #pref + #suff + 1)
+      if not corrupted then
+        for i = 1, #pref do
+          if lines[i] ~= pref[i] then
+            corrupted = true
+            break
+          end
+        end
+      end
+      if not corrupted then
+        for j = 1, #suff do
+          if lines[#lines - #suff + j] ~= suff[j] then
+            corrupted = true
+            break
+          end
+        end
+      end
+      if corrupted then
+        local mid_start = #pref + 1
+        local mid_end = #lines - #suff
+        local middle = {}
+        if mid_end >= mid_start then
+          for i = mid_start, mid_end do
+            table.insert(middle, lines[i])
+          end
+        else
+          table.insert(middle, string.format('# PLAN %d', active_plan_idx))
+        end
+        local restored = {}
+        for _, l in ipairs(pref) do
+          table.insert(restored, l)
+        end
+        for _, l in ipairs(middle) do
+          table.insert(restored, l)
+        end
+        for _, l in ipairs(suff) do
+          table.insert(restored, l)
+        end
+        guard_active = true
+        vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, restored)
+        guard_active = false
+        local min_r, max_r = get_bounds()
+        local cur = vim.api.nvim_win_get_cursor(0)
+        if cur[1] < min_r then
+          pcall(vim.api.nvim_win_set_cursor, 0, { min_r, 0 })
+        elseif cur[1] > max_r then
+          pcall(vim.api.nvim_win_set_cursor, 0, { max_r, 0 })
+        end
+        warn_ro()
+      end
+      local min_r, max_r = get_bounds()
+      apply_active_plan_highlights(bufnr, min_r, max_r)
+    end,
+  })
+
+  apply_active_plan_highlights(bufnr, start_row, end_row)
+  return start_row, end_row
+end
+
 local run_current_plan
 local run_snapshot_step
 local open_plan_output_editor
+local open_improvement_plan_editor
+local open_analysis_prompt_editor
 
 local function collect_plan_bug_ids(plan)
   local ids = {}
@@ -1327,15 +2171,37 @@ local function collect_plan_bug_ids(plan)
 end
 
 local function open_all_done_summary(mb)
+  fix_state.all_done = true
+  M.write_exit_info({ completed = true, completedPlans = #fix_state.plans })
   local done_file = vim.fs.joinpath(fix_state.session_dir, '99_summary.md')
+  local repo_dir = fix_state.repo_root or detect_repo_root({})
+  local ana_id = (fix_state.analysis_conv_id and fix_state.analysis_conv_id ~= '<new>') and fix_state.analysis_conv_id or ''
+  local fix_id = (fix_state.fix_conv_id and fix_state.fix_conv_id ~= '<new>') and fix_state.fix_conv_id or ''
   local lines = {
-    '# 🎉 majiang bug fix 全部 PLAN 已完成！',
+    '# 🎉 majiang bug pull 全部 PLAN 已完成！',
     '',
     string.format('- 本次共完成 **%d** 个 PLAN（关联 Bug：%s）', #fix_state.plans, table.concat(vim.tbl_map(function(id) return '#' .. tostring(id) end, fix_state.selected_ids), ', ')),
-    string.format('- 修复使用会话 ID：`%s`', tostring(fix_state.fix_conv_id or '')),
-    '- 按 `-` 返回 Bug 列表页。',
+    string.format('- 分析会话 ID：`%s`', ana_id ~= '' and ana_id or '(无)'),
+    string.format('- 修复使用会话 ID：`%s`', fix_id ~= '' and fix_id or '(无)'),
+    '- 按 `-` 返回 Bug 列表页；退出 Neovim 后终端也会自动打印下方重进命令。',
+    '',
+    '## 🔁 重新进入会话命令',
     '',
   }
+  if ana_id ~= '' then
+    table.insert(lines, '- **重新进入分析会话**：')
+    table.insert(lines, '  ```bash')
+    table.insert(lines, string.format('  cd %q && agy -r %s', repo_dir, ana_id))
+    table.insert(lines, '  ```')
+  end
+  if fix_id ~= '' then
+    local same_tag = (ana_id ~= '' and ana_id == fix_id) and '（与分析复用同一会话）' or ''
+    table.insert(lines, '- **重新进入 Bug 修复会话**' .. same_tag .. '：')
+    table.insert(lines, '  ```bash')
+    table.insert(lines, string.format('  cd %q && agy -r %s', repo_dir, fix_id))
+    table.insert(lines, '  ```')
+  end
+  table.insert(lines, '')
   for i, p in ipairs(fix_state.plans) do
     table.insert(lines, string.format('## PLAN %d: %s ✅', i, p.title))
     local pids = collect_plan_bug_ids(p)
@@ -1443,7 +2309,8 @@ local function open_snapshot_decision_modal(mb, diff_url)
     local function advance_after_plan()
       if fix_state.plan_idx < #fix_state.plans then
         fix_state.plan_idx = fix_state.plan_idx + 1
-        run_current_plan(mb)
+        M.write_exit_info({ completed = false, completedPlans = cur_plan_idx })
+        open_improvement_plan_editor(mb, nil)
       else
         open_all_done_summary(mb)
       end
@@ -1492,9 +2359,9 @@ local function open_snapshot_decision_modal(mb, diff_url)
     end
     close_modal()
     fix_state.comment_round = fix_state.comment_round + 1
-    local tpl = fetch_prompt_text({ 'bug', 'fix' }, 'fix-diff-comments')
+    local tpl = fetch_prompt_text({ 'bug', 'pull' }, 'fix-diff-comments')
     if tpl == '' then
-      tpl = '请根据以下 version-diff 界面评论修复问题并重新编译 web 和 wx（不要执行截图命令）：\n'
+      tpl = '请根据以下 version-diff 界面评论修复问题、重新编译 web 和 wx 并提交本地 git（不要执行截图命令）：\n'
     end
     local pfile = vim.fs.joinpath(
       fix_state.session_dir,
@@ -1507,6 +2374,7 @@ local function open_snapshot_decision_modal(mb, diff_url)
     write_file(pfile, tpl .. '\n\n' .. comments_text .. '\n')
     run_agy_task(mb, {
       prompt_file = pfile,
+      failure_prompt_file = pfile,
       out_json = ofile,
       conversation_id = fix_state.fix_conv_id,
       model = fix_state.fix_model,
@@ -1517,7 +2385,7 @@ local function open_snapshot_decision_modal(mb, diff_url)
       set_last_fix = true,
     }, function(res)
       if not res.ok then
-        vim.notify('[majiang bug fix] 根据网页评论修复失败，重新弹出决策窗口', vim.log.levels.ERROR)
+        vim.notify('[majiang bug pull] 根据网页评论修复失败（原因已写入评论提示词末尾），重新弹出决策窗口', vim.log.levels.ERROR)
         open_snapshot_decision_modal(mb, diff_url)
         return
       end
@@ -1573,10 +2441,10 @@ open_plan_output_editor = function(mb, raw_output)
 
   local function make_out_hint()
     return string.format(
-      '[Bug Fix · PLAN %d/%d 输出 · 模型: %s] 顶部已提交内容只读；在「### 继续改进」下写补充按 Ctrl+Enter 继续，留空进截图，<leader>m 切模型',
+      '[Bug Pull · PLAN %d/%d 输出 · 模型: %s] 顶部已提交内容只读；在「### 继续改进」下写补充按 Ctrl+Enter 继续，留空进截图，<leader>m 切模型',
       fix_state.plan_idx,
       #fix_state.plans,
-      tostring(fix_state.fix_model_label or '默认模型')
+      tostring(fix_state.fix_model_label or M.format_model_display(fix_state.fix_model))
     )
   end
   open_editable_step_buffer(out_md, make_out_hint(), function(_, edited_text)
@@ -1590,6 +2458,7 @@ open_plan_output_editor = function(mb, raw_output)
       write_file(pfile, followup .. '\n')
       run_agy_task(mb, {
         prompt_file = pfile,
+        failure_prompt_file = out_md,
         out_json = ofile,
         conversation_id = fix_state.fix_conv_id,
         model = fix_state.fix_model,
@@ -1600,6 +2469,8 @@ open_plan_output_editor = function(mb, raw_output)
         set_last_fix = true,
       }, function(res)
         if not res.ok then
+          local failed_body = read_file(out_md) or edited_text
+          open_plan_output_editor(mb, failed_body)
           return
         end
         if res.conversationId and res.conversationId ~= '' then
@@ -1662,9 +2533,9 @@ run_current_plan = function(mb)
   local detail_bug_ids = #plan_bug_ids > 0 and plan_bug_ids or fix_state.selected_ids
 
   local function launch_plan_agy()
-    local tpl = fetch_prompt_text({ 'bug', 'fix' }, 'fix-plan')
+    local tpl = fetch_prompt_text({ 'bug', 'pull' }, 'fix-plan')
     if tpl == '' then
-      tpl = '请按照下方 PLAN 实施代码修复、运行测试，并同时编译 web 与 wx：\n'
+      tpl = '请按照下方 PLAN 实施代码修复、运行测试、同时编译 web 与 wx，并在完成后提交本地 git：\n'
     end
     local pfile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_prompt.md', fix_state.plan_idx))
     local ofile = vim.fs.joinpath(fix_state.session_dir, string.format('plan_%d_result.json', fix_state.plan_idx))
@@ -1672,6 +2543,7 @@ run_current_plan = function(mb)
 
     run_agy_task(mb, {
       prompt_file = pfile,
+      failure_prompt_file = pfile,
       out_json = ofile,
       conversation_id = fix_state.fix_conv_id,
       model = fix_state.fix_model,
@@ -1682,6 +2554,21 @@ run_current_plan = function(mb)
       set_last_fix = true,
     }, function(res)
       if not res.ok then
+        -- Also append failure reason right at the end of the active PLAN in 02_improvement_plan.md & re-open it!
+        if fix_state.plan_file and vim.fn.filereadable(fix_state.plan_file) == 1 then
+          local cur_raw = read_file(fix_state.plan_file) or ''
+          local plines = vim.split(cur_raw:gsub('\r\n', '\n'), '\n', { plain = true })
+          local ranges = M.compute_plan_line_ranges(plines)
+          local rng = ranges[fix_state.plan_idx] or ranges[#ranges]
+          local err_line = string.format('> ❌ 执行失败（%s）：%s', os.date('%Y-%m-%d %H:%M:%S'), tostring(res.error or '执行失败'))
+          if rng then
+            table.insert(plines, rng.end_row + 1, err_line)
+          else
+            table.insert(plines, err_line)
+          end
+          write_file(fix_state.plan_file, table.concat(plines, '\n') .. '\n')
+          open_improvement_plan_editor(mb, nil)
+        end
         return
       end
       if res.conversationId and res.conversationId ~= '' then
@@ -1715,22 +2602,68 @@ run_current_plan = function(mb)
   end
 end
 
-local function open_improvement_plan_editor(mb, plan_text)
+open_improvement_plan_editor = function(mb, plan_text)
   local rt = mb._get_runtime()
   local plan_file = vim.fs.joinpath(fix_state.session_dir, '02_improvement_plan.md')
-  write_file(plan_file, tostring(plan_text or '') .. '\n')
+  fix_state.plan_file = plan_file
+  if plan_text ~= nil then
+    write_file(plan_file, tostring(plan_text or '') .. '\n')
+    local parsed = M.parse_improvement_plans(plan_text)
+    fix_state.plans = parsed
+    fix_state.plan_idx = 1
+    fix_state.fix_conv_id = nil
+  end
+  local active_idx = math.max(1, fix_state.plan_idx or 1)
+  local total_plans = math.max(active_idx, #(fix_state.plans or {}))
+  local is_locked_single_plan = (active_idx > 1)
 
-  local hint = '[Bug Fix · 改进方案编辑] 可自由编辑各 # PLAN，确认后按 Ctrl+Enter 选择修复会话并开始逐项修复'
-  open_editable_step_buffer(plan_file, hint, function(_, edited_plan)
+  local function make_plan_hint()
+    local model_disp = fix_state.fix_model_label or M.format_model_display(fix_state.fix_model)
+    if not is_locked_single_plan then
+      if fix_state.fix_conv_id == nil then
+        return string.format(
+          '[Bug Pull · 改进方案总览（共 %d 个 PLAN，全部可自由修改）] 确认后按 Ctrl+Enter 选择修复会话并执行 PLAN 1',
+          total_plans
+        )
+      end
+      return string.format(
+        '[Bug Pull · 改进方案总览（共 %d 个 PLAN，全部可自由修改）· 模型: %s] 按 Ctrl+Enter 执行 PLAN 1，<leader>m 切模型',
+        total_plans,
+        tostring(model_disp)
+      )
+    end
+    return string.format(
+      '[Bug Pull · 改进方案 PLAN %d/%d（展示全部，仅高亮 PLAN %d 可修改并修复）· 模型: %s] 按 Ctrl+Enter 执行 PLAN %d，<leader>m 切模型',
+      active_idx,
+      total_plans,
+      active_idx,
+      tostring(model_disp),
+      active_idx
+    )
+  end
+
+  open_editable_step_buffer(plan_file, make_plan_hint(), function(_, edited_plan)
     local plans = M.parse_improvement_plans(edited_plan)
     if #plans == 0 then
-      vim.notify('[majiang bug fix] 改进方案内容为空，无法继续', vim.log.levels.ERROR)
+      vim.notify('[majiang bug pull] 改进方案内容为空，无法继续', vim.log.levels.ERROR)
+      return
+    end
+    if is_locked_single_plan and #plans < active_idx then
+      vim.notify(
+        string.format('[majiang bug pull] 请保留 "# PLAN %d ..." 标题行，当前阶段只能修改并修复 PLAN %d', active_idx, active_idx),
+        vim.log.levels.ERROR
+      )
       return
     end
     fix_state.plans = plans
-    fix_state.plan_idx = 1
+    fix_state.plan_idx = active_idx
 
-    -- Pick Fix Conversation ID -> then Pick Fix Model (default pre-selected!)
+    if fix_state.fix_conv_id ~= nil and fix_state.fix_conv_id ~= '' then
+      run_current_plan(mb)
+      return
+    end
+
+    -- First PLAN: Pick Fix Conversation ID -> then Pick Fix Model (default pre-selected!)
     M.open_conversation_picker({
       dir = rt.dir,
       mode = 'fix',
@@ -1748,21 +2681,110 @@ local function open_improvement_plan_editor(mb, plan_text)
         })
       end,
     })
+  end, function(bufnr)
+    local start_row = 1
+    if is_locked_single_plan then
+      start_row = protect_active_plan_only(bufnr, active_idx, total_plans)
+    else
+      vim.b[bufnr].majiang_plan_lock_enabled = false
+      vim.b[bufnr].majiang_plan_active_idx = nil
+      vim.api.nvim_buf_clear_namespace(bufnr, PLAN_HL_NS, 0, -1)
+    end
+    vim.keymap.set('n', '<leader>m', function()
+      M.open_model_picker({
+        title = '切换修复阶段 agy 模型',
+        selected_model = fix_state.fix_model,
+        on_select = function(pm)
+          fix_state.fix_model = pm.id
+          fix_state.fix_model_label = pm.short_label or pm.label
+          vim.wo.statusline = ' ' .. make_plan_hint() .. ' '
+          vim.notify('[majiang bug pull] 已切换修复模型：' .. tostring(fix_state.fix_model_label), vim.log.levels.INFO)
+        end,
+      })
+    end, { buffer = bufnr, noremap = true, silent = true, desc = 'Majiang Bug Pull: 切换 agy 修复模型' })
+    pcall(vim.api.nvim_win_set_cursor, 0, { start_row, 0 })
   end)
 end
 
---- Entry point called when user presses `<C-]>` on `[AI分析]` in `bug fix` list buffer!
+open_analysis_prompt_editor = function(mb, prompt_file, chosen_conv, ro_end_row, jump_to_bottom)
+  local function make_analysis_hint()
+    local cur_conv = (fix_state.analysis_conv_id and fix_state.analysis_conv_id ~= '') and fix_state.analysis_conv_id or chosen_conv
+    return string.format(
+      '[Bug Pull · 分析输入] 已汇总 %d 个 Bug（会话: %s · 模型: %s）；顶部只读，下方可编辑，Ctrl+Enter 分析，<leader>m 切模型',
+      #fix_state.selected_ids,
+      (not cur_conv or cur_conv == '<new>') and '<new>' or tostring(cur_conv):sub(1, 8),
+      tostring(fix_state.analysis_model_label or M.format_model_display(fix_state.analysis_model))
+    )
+  end
+  open_editable_step_buffer(prompt_file, make_analysis_hint(), function()
+    local out_json = vim.fs.joinpath(fix_state.session_dir, '01_analysis_result.json')
+    local id_str = table.concat(vim.tbl_map(function(i) return '#' .. tostring(i) end, fix_state.selected_ids), ',')
+    local active_conv = (fix_state.analysis_conv_id and fix_state.analysis_conv_id ~= '') and fix_state.analysis_conv_id or chosen_conv
+    run_agy_task(mb, {
+      prompt_file = prompt_file,
+      failure_prompt_file = prompt_file,
+      out_json = out_json,
+      conversation_id = active_conv,
+      model = fix_state.analysis_model,
+      kind = 'analysis',
+      title = 'AI 调研分析 Bug ' .. id_str,
+      brief = '分析 ' .. id_str,
+      detail = string.format('批量分析选中工单（%s），生成分 PLAN 改进方案', id_str),
+      set_last_analysis = true,
+    }, function(res)
+      if not res.ok then
+        open_analysis_prompt_editor(mb, prompt_file, active_conv, ro_end_row, true)
+        return
+      end
+      if res.conversationId and res.conversationId ~= '' then
+        fix_state.analysis_conv_id = res.conversationId
+      end
+      open_improvement_plan_editor(mb, res.response or '')
+    end)
+  end, function(bufnr)
+    -- Scan actual loaded buffer lines for ANALYSIS_EDIT_SEPARATOR so multi-line bug descriptions/messages never skew ro_end!
+    local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local actual_ro_end = ro_end_row
+    for i = #buf_lines, 1, -1 do
+      if buf_lines[i] == ANALYSIS_EDIT_SEPARATOR then
+        actual_ro_end = i
+        break
+      end
+    end
+    protect_readonly_top_prefix(bufnr, actual_ro_end, '[majiang bug pull] 顶部已提交 Bug 汇总只读，请在分隔线下方编辑分析提示词')
+    vim.keymap.set('n', '<leader>m', function()
+      M.open_model_picker({
+        title = '切换分析阶段 agy 模型',
+        selected_model = fix_state.analysis_model,
+        on_select = function(pm)
+          fix_state.analysis_model = pm.id
+          fix_state.analysis_model_label = pm.short_label or pm.label
+          vim.wo.statusline = ' ' .. make_analysis_hint() .. ' '
+          vim.notify('[majiang bug pull] 已切换分析模型：' .. tostring(fix_state.analysis_model_label), vim.log.levels.INFO)
+        end,
+      })
+    end, { buffer = bufnr, noremap = true, silent = true, desc = 'Majiang Bug Pull: 切换 agy 分析模型' })
+    local target_row = jump_to_bottom
+        and vim.api.nvim_buf_line_count(bufnr)
+      or math.min(vim.api.nvim_buf_line_count(bufnr), (actual_ro_end or 1) + 1)
+    pcall(vim.api.nvim_win_set_cursor, 0, { target_row, 0 })
+  end)
+end
+
+--- Entry point called when user presses `<CR>` / `<C-]>` on `[AI分析]` in `bug pull` list buffer!
 function M.start_ai_analysis_flow(mb, selected_ids, opts)
   opts = opts or {}
   local rt = mb._get_runtime()
   if not selected_ids or #selected_ids == 0 then
-    vim.notify('[majiang bug fix] 请先在 Bug 范围内按 - 或 = 至少勾选 1 个 Bug，再启动 [AI分析]！', vim.log.levels.WARN)
+    vim.notify('[majiang bug pull] 请先在 Bug 范围内按 - 或 = 至少勾选 1 个 Bug，再启动 [AI分析]！', vim.log.levels.WARN)
     return false
   end
   if type(mb.save_index_view) == 'function' then
     mb.save_index_view()
   end
   fix_state.repo_root = detect_repo_root(opts)
+  fix_state.all_done = false
+  fix_state.fix_conv_id = nil
   fix_state.selected_ids = vim.deepcopy(selected_ids)
   table.sort(fix_state.selected_ids)
   fix_state.session_dir = vim.fs.joinpath(rt.dir, 'fix_sessions', 'session_' .. os.date('%Y%m%d_%H%M%S'))
@@ -1780,70 +2802,15 @@ function M.start_ai_analysis_flow(mb, selected_ids, opts)
         on_select = function(picked_model)
           fix_state.analysis_model = picked_model.id
           fix_state.analysis_model_label = picked_model.short_label or picked_model.label
-          vim.notify('[majiang bug fix] 正在拉取最新 Bug 列表与聊天记录...', vim.log.levels.INFO)
+          vim.notify('[majiang bug pull] 正在拉取最新 Bug 列表与聊天记录...', vim.log.levels.INFO)
 
           -- Pull latest bug list from server before building aggregated file!
           mb.sync_incremental({ full = true, silent = true }, function()
             local prompt_file = vim.fs.joinpath(fix_state.session_dir, '01_analysis_prompt.md')
+            fix_state.analysis_prompt_file = prompt_file
             local content, ro_end_row = build_selected_bugs_summary(mb, fix_state.selected_ids)
             write_file(prompt_file, content)
-
-            local function make_analysis_hint()
-              return string.format(
-                '[Bug Fix · 分析输入] 已汇总 %d 个 Bug（会话: %s · 模型: %s）；顶部只读，下方可编辑，Ctrl+Enter 分析，<leader>m 切模型',
-                #fix_state.selected_ids,
-                chosen_conv == '<new>' and '<new>' or chosen_conv:sub(1, 8),
-                tostring(fix_state.analysis_model_label or '默认模型')
-              )
-            end
-            open_editable_step_buffer(prompt_file, make_analysis_hint(), function()
-              local out_json = vim.fs.joinpath(fix_state.session_dir, '01_analysis_result.json')
-              local id_str = table.concat(vim.tbl_map(function(i) return '#' .. tostring(i) end, fix_state.selected_ids), ',')
-              run_agy_task(mb, {
-                prompt_file = prompt_file,
-                out_json = out_json,
-                conversation_id = chosen_conv,
-                model = fix_state.analysis_model,
-                kind = 'analysis',
-                title = 'AI 调研分析 Bug ' .. id_str,
-                brief = '分析 ' .. id_str,
-                detail = string.format('批量分析选中工单（%s），生成分 PLAN 改进方案', id_str),
-                set_last_analysis = true,
-              }, function(res)
-                if not res.ok then
-                  return
-                end
-                if res.conversationId and res.conversationId ~= '' then
-                  fix_state.analysis_conv_id = res.conversationId
-                end
-                open_improvement_plan_editor(mb, res.response or '')
-              end)
-            end, function(bufnr)
-              -- Scan actual loaded buffer lines for ANALYSIS_EDIT_SEPARATOR so multi-line bug descriptions/messages never skew ro_end!
-              local buf_lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-              local actual_ro_end = ro_end_row
-              for i = #buf_lines, 1, -1 do
-                if buf_lines[i] == ANALYSIS_EDIT_SEPARATOR then
-                  actual_ro_end = i
-                  break
-                end
-              end
-              protect_readonly_top_prefix(bufnr, actual_ro_end, '[majiang bug fix] 顶部已提交 Bug 汇总只读，请在分隔线下方编辑分析提示词')
-              vim.keymap.set('n', '<leader>m', function()
-                M.open_model_picker({
-                  title = '切换分析阶段 agy 模型',
-                  selected_model = fix_state.analysis_model,
-                  on_select = function(pm)
-                    fix_state.analysis_model = pm.id
-                    fix_state.analysis_model_label = pm.short_label or pm.label
-                    vim.wo.statusline = ' ' .. make_analysis_hint() .. ' '
-                    vim.notify('[majiang bug fix] 已切换分析模型：' .. tostring(fix_state.analysis_model_label), vim.log.levels.INFO)
-                  end,
-                })
-              end, { buffer = bufnr, noremap = true, silent = true, desc = 'Majiang Bug Fix: 切换 agy 分析模型' })
-              local edit_start = math.min(vim.api.nvim_buf_line_count(bufnr), (actual_ro_end or 1) + 1)
-              pcall(vim.api.nvim_win_set_cursor, 0, { edit_start, 0 })
-            end)
+            open_analysis_prompt_editor(mb, prompt_file, chosen_conv, ro_end_row, false)
           end)
         end,
       })
@@ -1859,5 +2826,7 @@ end
 function M._get_state()
   return fix_state
 end
+
+M._run_in_term = run_in_term
 
 return M

@@ -1,5 +1,5 @@
--- Automated headless Neovim end-to-end regression spec for `majiang bug pull` hardening
--- AND full `majiang bug fix` state machine (`user.majiang_bug` + `user.majiang_bug_fix`)!
+-- Automated headless Neovim end-to-end regression spec for unified `majiang bug pull`
+-- (merged pull+fix state machine, enlarged inline checkbox, active-PLAN edit lock, Ctrl+C interrupt & /model, failure write-back)
 local mb = require('user.majiang_bug')
 local fix = require('user.majiang_bug_fix')
 
@@ -16,7 +16,8 @@ local function assert_true(cond, msg)
 end
 
 local tmpdir = vim.fn.tempname() .. '_majiang_bug_fix_spec'
-local tmplock = vim.fn.tempname() .. '_bug_fix.lock.json'
+local tmplock = vim.fn.tempname() .. '_bug_pull.lock.json'
+local tmpexit = vim.fn.tempname() .. '_bug_pull_exit.json'
 vim.fn.mkdir(tmpdir, 'p')
 
 local server_bugs = {
@@ -114,10 +115,12 @@ local function mock_http(_, url_path, body, cb)
 end
 
 -- ============================================================
--- 1. Verify `bug pull`: list forbids Insert mode + saving uncommitted draft adds [未提交]
+-- 1. Verify plain `bug pull` (`fix_mode=false`): list forbids Insert mode + saving uncommitted draft adds [未提交]
 -- ============================================================
 local pull_buf = mb.open({
   dir = tmpdir,
+  fix_mode = false,
+  skip_lock = true,
   web_base = 'http://localhost:7567',
   http_fn = mock_http,
 })
@@ -139,12 +142,13 @@ local idx_text_after_save = table.concat(vim.api.nvim_buf_get_lines(pull_buf, 0,
 assert_true(idx_text_after_save:find('#201%[4%] 商店按钮点击无响应.-%[未提交%]') ~= nil, 'Index list reflects [未提交] after saving draft')
 
 -- ============================================================
--- 2. Verify Single-Instance Lock on `bug fix`
+-- 2. Verify Single-Instance Lock on unified `bug pull` (`mb.open` default)
 -- ============================================================
 local opened_urls = {}
-local fix_buf, lerr = mb.open_fix({
+local fix_buf, lerr = mb.open({
   dir = tmpdir,
   lock_path = tmplock,
+  exit_info_file = tmpexit,
   web_base = 'http://localhost:7567',
   repo_root = '/Users/suremoon/workspace/majiang',
   http_fn = mock_http,
@@ -153,18 +157,18 @@ local fix_buf, lerr = mb.open_fix({
   end,
 })
 mb.stop_timers()
-assert_true(fix_buf ~= nil and lerr == nil, 'First open_fix acquires exclusive lock')
+assert_true(fix_buf ~= nil and lerr == nil, 'First unified mb.open acquires exclusive lock')
 
 -- Attempt duplicate lock acquisition while alive -> must fail!
 local ok2, err2 = fix.acquire_lock({ lock_path = tmplock })
-assert_eq(ok2, false, 'Second simultaneous bug fix must be rejected by lock')
-assert_true(tostring(err2):find('同时只能运行一个 bug fix', 1, true) ~= nil, 'Duplicate lock error message in Chinese')
+assert_eq(ok2, false, 'Second simultaneous bug pull must be rejected by lock')
+assert_true(tostring(err2):find('同时只能运行一个 bug pull', 1, true) ~= nil, 'Duplicate lock error message says bug pull in Chinese')
 
 -- ============================================================
--- 3. Verify `bug fix` List Layout: Read-Only, Top/Bottom Descriptions + Status Legend + [AI分析], Left Sign Column Checkboxes, - / = Toggle
+-- 3. Verify Unified `bug pull` List Layout: Read-Only, Top/Bottom Descriptions + Status Legend + [AI分析], Enlarged 2-Row Inline Checkboxes, - / = Toggle
 -- ============================================================
 vim.api.nvim_feedkeys('a', 'x', false)
-assert_eq(vim.fn.mode(), 'n', 'Pressing a on fix list cannot enter Insert mode')
+assert_eq(vim.fn.mode(), 'n', 'Pressing a on unified bug pull list cannot enter Insert mode')
 
 local flines = vim.api.nvim_buf_get_lines(fix_buf, 0, -1, false)
 assert_true(flines[1]:find('%[AI分析%]') ~= nil, 'Top bar contains [AI分析]')
@@ -174,29 +178,37 @@ assert_true(flines[3]:find('状态说明：', 1, true) ~= nil, 'Top has status s
 assert_true(flines[#flines - 2]:find('操作说明：', 1, true) ~= nil, 'Bottom has operation instructions')
 assert_true(flines[#flines - 1]:find('状态说明：', 1, true) ~= nil, 'Bottom has status stage legend')
 
-local ns = vim.api.nvim_get_namespaces().majiang_bug_hl
 local function get_sign_on_bug(id)
-  local lines = vim.api.nvim_buf_get_lines(fix_buf, 0, -1, false)
-  for i, l in ipairs(lines) do
-    if l:match('^#' .. tostring(id) .. '%[') then
-      local marks = vim.api.nvim_buf_get_extmarks(fix_buf, ns, { i - 1, 0 }, { i - 1, -1 }, { details = true })
-      for _, m in ipairs(marks) do
-        if m[4] and m[4].sign_text then
-          return vim.trim(m[4].sign_text), i
-        end
-      end
-      return nil, i
-    end
+  local state, row = mb.get_bug_checkbox_visual(fix_buf, id)
+  if state == 'checked' then
+    return '☑', row
+  elseif state == 'unchecked' then
+    return '☐', row
   end
-  return nil, nil
+  return nil, row
 end
 
 local sign201, row201 = get_sign_on_bug(201)
 local sign202, row202 = get_sign_on_bug(202)
-assert_eq(sign201, '☐', 'Bug #201 starts unchecked in left sign column')
-assert_eq(sign202, '☐', 'Bug #202 starts unchecked in left sign column')
--- Verify checkbox symbol is NOT inside buffer text!
-assert_true(flines[row201]:find('☐', 1, true) == nil and flines[row201]:find('☑', 1, true) == nil, 'Checkbox is in sign column, NOT buffer text')
+assert_eq(sign201, '☐', 'Bug #201 starts unchecked with enlarged inline checkbox')
+assert_eq(sign202, '☐', 'Bug #202 starts unchecked with enlarged inline checkbox')
+-- Verify 2-row inline virtual extmarks render `╭───╮` on header row and `╰───╯` on status row without polluting buffer text!
+local hl_ns = vim.api.nvim_get_namespaces().majiang_bug_hl
+local marks_h201 = vim.api.nvim_buf_get_extmarks(fix_buf, hl_ns, { row201 - 1, 0 }, { row201 - 1, 0 }, { details = true })
+local marks_s201 = vim.api.nvim_buf_get_extmarks(fix_buf, hl_ns, { row201, 0 }, { row201, 0 }, { details = true })
+local has_top_box, has_bot_box = false, false
+for _, m in ipairs(marks_h201) do
+  if m[4] and m[4].virt_text_pos == 'inline' and m[4].virt_text and m[4].virt_text[1] and m[4].virt_text[1][1]:find('╭───╮', 1, true) then
+    has_top_box = true
+  end
+end
+for _, m in ipairs(marks_s201) do
+  if m[4] and m[4].virt_text_pos == 'inline' and m[4].virt_text and m[4].virt_text[1] and m[4].virt_text[1][1]:find('╰───╯', 1, true) then
+    has_bot_box = true
+  end
+end
+assert_true(has_top_box and has_bot_box, 'Unchecked bug renders 2-row tall x 5-cell wide inline box (╭───╮ / ╰───╯)')
+assert_true(flines[row201]:find('☐', 1, true) == nil and flines[row201]:find('╭', 1, true) == nil, 'Checkbox is virtual inline extmark, NOT buffer text')
 
 -- Toggle #201 using `-` on its description line (row201 + 2), and toggle #202 using `=` on its status line (row202 + 1)!
 vim.api.nvim_win_set_cursor(0, { row201 + 2, 0 })
@@ -482,12 +494,37 @@ vim.api.nvim_buf_set_lines(prompt_buf, -1, -1, false, { '附加分析指令：�
 local prompt_tail = vim.api.nvim_buf_get_lines(prompt_buf, -2, -1, false)[1]
 assert_eq(prompt_tail, '附加分析指令：重点排查点击事件', 'Bottom prompt area below separator remains editable')
 
--- Hit <C-CR> -> runs agy analysis (default model => no --model flag!) -> opens editable `02_improvement_plan.md`!
+-- Hit <C-CR> -> runs agy analysis (default model => no --model flag!) -> first display of `02_improvement_plan.md` shows ALL PLANs with ALL PLANs freely editable (no partial highlight or lock)!
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
 assert_eq(extract_flag(term_runs[#term_runs].cmd, '--model'), nil, 'Default model omits --model flag')
 local plan_buf = vim.api.nvim_get_current_buf()
-local plan_buf_text = table.concat(vim.api.nvim_buf_get_lines(plan_buf, 0, -1, false), '\n')
-assert_true(plan_buf_text:find('# PLAN 1 修复商店点击无响应', 1, true) ~= nil, 'Opened editable improvement plan generated by agy')
+local plan_buf_lines = vim.api.nvim_buf_get_lines(plan_buf, 0, -1, false)
+local plan_buf_text = table.concat(plan_buf_lines, '\n')
+assert_true(plan_buf_text:find('# PLAN 1 修复商店点击无响应', 1, true) ~= nil, 'First display shows PLAN 1')
+assert_true(plan_buf_text:find('# PLAN 2 修复背包小屏字体重叠', 1, true) ~= nil, 'First display shows PLAN 2')
+
+-- Verify first display has NO active-only highlight/dimming lock and BOTH PLAN 1 and PLAN 2 are freely editable!
+local plan_hl_ns = vim.api.nvim_get_namespaces().majiang_bug_active_plan_hl
+local first_open_marks = vim.api.nvim_buf_get_extmarks(plan_buf, plan_hl_ns, 0, -1, {})
+assert_eq(#first_open_marks, 0, 'First display of 02_improvement_plan.md applies no partial highlight/dimming')
+assert_eq(vim.b[plan_buf].majiang_plan_lock_enabled, false, 'First display unlocks all PLANs for editing')
+local plan2_row = nil
+for i, l in ipairs(plan_buf_lines) do
+  if l:match('^#%s+PLAN%s+2') then
+    plan2_row = i
+    break
+  end
+end
+assert_true(plan2_row ~= nil and plan2_row > 1, 'Found # PLAN 2 row in 02_improvement_plan.md')
+-- Edit PLAN 2 directly on first display and confirm the edit persists (NOT blocked/reverted)!
+vim.api.nvim_buf_set_lines(plan_buf, plan2_row - 1, plan2_row, false, { '# PLAN 2 修复背包小屏字体重叠（首轮可改）' })
+vim.api.nvim_exec_autocmds('TextChanged', { buffer = plan_buf })
+assert_eq(
+  vim.api.nvim_buf_get_lines(plan_buf, plan2_row - 1, plan2_row, false)[1],
+  '# PLAN 2 修复背包小屏字体重叠（首轮可改）',
+  'PLAN 2 can be freely edited on first display of 02_improvement_plan.md'
+)
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
 
 -- Hit <C-CR> on plan buffer -> opens Fix Conversation Picker (default bottom = `conv-ana-live`) -> <CR> -> opens Fix Floating Model Picker -> move down to `gemini-4-neon-high` (row 2) -> <CR> -> runs @STEP FIX_PER_PLAN PLAN 1 with --model gemini-4-neon-high!
 assert_eq(#batch_status_calls, 0, 'No batch-status call before PLAN 1 starts')
@@ -543,16 +580,60 @@ assert_eq(#term_runs, runs_before_e + 2, 'Pressing e runs agy comment-fix AND au
 assert_true(term_runs[runs_before_e + 1].title:find('根据网页评论修复', 1, true) ~= nil, 'First ran comment-fix agy task')
 assert_true(term_runs[runs_before_e + 2].title:find('@STEP snapshot', 1, true) ~= nil, 'Then jumped back to @STEP snapshot')
 
--- Press `y` -> first marks PLAN 1's bug (#201) as `pending_verify` (等待验收), then advances to @STEP FIX_PER_PLAN PLAN 2 and sets PLAN 2's bug (#202) to `in_progress` (处理中)!
+-- Press `y` -> marks PLAN 1's bug (#201) as `pending_verify` (等待验收), then re-opens `02_improvement_plan.md` focused & softly highlighted on PLAN 2 ONLY (locking PLAN 1 read-only)!
 local snap_modal_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n')
 assert_true(snap_modal_text:find('点击正常弹出', 1, true) ~= nil, 'Snapshot decision modal shows current PLAN acceptance plan')
 vim.api.nvim_feedkeys('y', 'x', false)
-assert_true(term_runs[#term_runs].title:find('PLAN 2/2', 1, true) ~= nil, 'Pressing y advances to @STEP FIX_PER_PLAN PLAN 2/2')
-assert_eq(#batch_status_calls, 3, 'PLAN 1 pending_verify + PLAN 2 in_progress triggered 2 more batch-status calls')
+assert_eq(#batch_status_calls, 2, 'Finishing PLAN 1 triggered batch-status pending_verify')
 assert_eq(batch_status_calls[2].action, 'pending_verify', 'Finishing PLAN 1 sets status action=pending_verify')
 assert_eq(vim.inspect(batch_status_calls[2].ids), vim.inspect({ 201 }), 'Finishing PLAN 1 marks ONLY PLAN 1 bug (#201) as pending_verify')
 assert_eq(server_bugs[201].status, 'pending_verify', 'Server bug #201 is now pending_verify (等待验收)')
 assert_eq(mb._get_runtime().state.bugs['201'].server_status, 'pending_verify', 'Local state bug #201 updated to pending_verify')
+
+-- Now back on `02_improvement_plan.md` showing ALL PLANs (PLAN 1 + PLAN 2), with ONLY PLAN 2 softly highlighted & editable, and PLAN 1 dimmed + locked read-only!
+local plan_buf2 = vim.api.nvim_get_current_buf()
+local plan_buf2_text = table.concat(vim.api.nvim_buf_get_lines(plan_buf2, 0, -1, false), '\n')
+assert_true(plan_buf2_text:find('# PLAN 1 修复商店点击无响应', 1, true) ~= nil, 'After PLAN 1 finishes, PLAN 1 is still displayed')
+assert_true(plan_buf2_text:find('# PLAN 2 修复背包小屏字体重叠（首轮可改）', 1, true) ~= nil, 'After PLAN 1 finishes, PLAN 2 (with first-display edit preserved) is displayed')
+assert_eq(vim.b[plan_buf2].majiang_plan_active_idx, 2, 'After PLAN 1 approval, 02_improvement_plan.md focuses on PLAN 2')
+assert_eq(vim.b[plan_buf2].majiang_plan_lock_enabled, true, 'After PLAN 1 approval, active-only PLAN lock is enabled')
+local p1_before_lock = vim.api.nvim_buf_get_lines(plan_buf2, 0, 1, false)[1]
+vim.api.nvim_win_set_cursor(0, { 1, 0 })
+vim.api.nvim_feedkeys('dd', 'x', false)
+assert_eq(vim.api.nvim_buf_get_lines(plan_buf2, 0, 1, false)[1], p1_before_lock, 'PLAN 1 is now read-only locked when editing PLAN 2')
+local p1_marks = vim.api.nvim_buf_get_extmarks(plan_buf2, plan_hl_ns, { 0, 0 }, { 0, -1 }, { details = true })
+local has_p1_dim, has_p1_active = false, false
+for _, m in ipairs(p1_marks) do
+  if m[4] and m[4].hl_group == 'MajiangBugInactivePlanFg' then
+    has_p1_dim = true
+  end
+  if m[4] and m[4].line_hl_group == 'MajiangBugActivePlanBg' then
+    has_p1_active = true
+  end
+end
+assert_true(has_p1_dim and not has_p1_active, 'PLAN 1 is dimmed and not highlighted when on PLAN 2')
+local p2_marks = vim.api.nvim_buf_get_extmarks(plan_buf2, plan_hl_ns, { plan2_row - 1, 0 }, { plan2_row - 1, -1 }, { details = true })
+local has_active_plan2_bg = false
+for _, m in ipairs(p2_marks) do
+  if m[4] and m[4].line_hl_group == 'MajiangBugActivePlanBg' then
+    has_active_plan2_bg = true
+  end
+end
+assert_true(has_active_plan2_bg, 'PLAN 2 rows are softly highlighted with MajiangBugActivePlanBg')
+-- Verify PLAN 2 itself CAN be edited while PLAN 1 is locked!
+vim.api.nvim_buf_set_lines(plan_buf2, plan2_row - 1, plan2_row, false, { '# PLAN 2 修复背包小屏字体重叠（第二轮微调）' })
+vim.api.nvim_exec_autocmds('TextChanged', { buffer = plan_buf2 })
+assert_eq(
+  vim.api.nvim_buf_get_lines(plan_buf2, plan2_row - 1, plan2_row, false)[1],
+  '# PLAN 2 修复背包小屏字体重叠（第二轮微调）',
+  'PLAN 2 remains editable while PLAN 1 is locked'
+)
+
+-- Press <C-CR> on PLAN 2 -> launches @STEP FIX_PER_PLAN PLAN 2/2 reusing fix_conv_id & sets #202 to `in_progress`!
+vim.api.nvim_win_set_cursor(0, { plan2_row, 0 })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+assert_true(term_runs[#term_runs].title:find('PLAN 2/2', 1, true) ~= nil, 'Pressing <C-CR> on PLAN 2 launches @STEP FIX_PER_PLAN PLAN 2/2')
+assert_eq(#batch_status_calls, 3, 'PLAN 2 start triggered batch-status in_progress')
 assert_eq(batch_status_calls[3].action, 'in_progress', 'PLAN 2 start sets status action=in_progress')
 assert_eq(vim.inspect(batch_status_calls[3].ids), vim.inspect({ 202 }), 'PLAN 2 updates its own ## 回复 bug IDs (#202)')
 assert_eq(server_bugs[202].status, 'in_progress', 'Server bug #202 is now in_progress')
@@ -561,7 +642,7 @@ assert_eq(mb._get_runtime().state.bugs['202'].server_status, 'in_progress', 'Loc
 local out2_text = table.concat(vim.api.nvim_buf_get_lines(vim.api.nvim_get_current_buf(), 0, -1, false), '\n')
 assert_true(out2_text:find('## 本 PLAN 验收计划', 1, true) ~= nil and out2_text:find('小屏无重叠', 1, true) ~= nil, 'PLAN 2 output appends PLAN 2 acceptance plan')
 
--- Leave PLAN 2 ### 继续改进 empty -> <C-CR> -> @STEP snapshot -> press `y` -> marks #202 pending_verify & opens all-done summary with both acceptance plans!
+-- Leave PLAN 2 ### 继续改进 empty -> <C-CR> -> @STEP snapshot -> press `y` -> marks #202 pending_verify & opens all-done summary with both acceptance plans AND resume commands!
 vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
 vim.api.nvim_feedkeys('y', 'x', false)
 assert_eq(#batch_status_calls, 4, 'Finishing PLAN 2 triggered batch-status pending_verify')
@@ -573,10 +654,120 @@ local final_text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), '\n
 assert_true(final_text:find('全部 PLAN 已完成', 1, true) ~= nil, 'Reaches final summary after all plans approved')
 assert_true(final_text:find('### 验收计划', 1, true) ~= nil and final_text:find('点击正常弹出', 1, true) ~= nil and final_text:find('小屏无重叠', 1, true) ~= nil, 'Final summary includes every completed PLAN acceptance plan')
 assert_true(final_text:find('%[等待验收%]') ~= nil, 'Final summary notes bugs updated to [等待验收]')
+assert_true(final_text:find('agy -r conv-ana-live', 1, true) ~= nil, 'Final summary includes agy -r resume command')
 
--- Cleanup lock & temp dir
+-- Verify exit_info_file was written with completed=true + analysisConvId + fixConvId!
+assert_eq(vim.fn.filereadable(tmpexit), 1, 'exit_info_file written on completion')
+local exit_f = io.open(tmpexit, 'r')
+local exit_json = vim.json.decode(exit_f:read('*a'))
+exit_f:close()
+assert_eq(exit_json.completed, true, 'exit_info_file records completed=true')
+assert_eq(exit_json.analysisConvId, 'conv-ana-live', 'exit_info_file records analysisConvId')
+assert_eq(exit_json.fixConvId, 'conv-ana-live', 'exit_info_file records fixConvId')
+
+-- ============================================================
+-- 7. Verify Default Model Display, Ctrl+C Interrupt Float (`/model` + `c` + `<C-CR>`), `:term` `bufhidden=hide` Directory Switch Survival, & Failure Write-Back!
+-- ============================================================
+-- 7a. Default model resolution from custom settings.json (orchestrator + explicit model)
+local tmp_settings = vim.fn.tempname() .. '_agy_settings.json'
+local sf = io.open(tmp_settings, 'w')
+sf:write(vim.json.encode({
+  model = 'Orchestrator (Neon)',
+  orchestrator = { planner = 'Gemini Carbon (High)', executor = 'Gemini Neon (XHigh)' },
+}))
+sf:close()
+local def_name, def_full = fix.read_default_agy_model(tmp_settings)
+assert_eq(def_name, 'Orchestrator (Neon)', 'Reads default model name from settings.json')
+assert_true(def_full:find('Orchestrator %(Neon%)') ~= nil and def_full:find('Gemini Carbon', 1, true) ~= nil, 'Default model display shows real model + orchestrator details')
+local def_fmt = fix.format_model_display('<default>', tmp_settings)
+assert_true(def_fmt:find('默认模型 · Orchestrator %(Neon%)') ~= nil, 'format_model_display formats concrete default model name')
+local hdr_preview = table.concat(fix.format_runner_header_preview({ title = '测试头', cwd = '/tmp', model = 'gemini-4-neon-high', conversation_id = 'conv-123' }), '\n')
+assert_true(hdr_preview:find('gemini-4-neon-high', 1, true) ~= nil and hdr_preview:find('Ctrl%+C') ~= nil, 'Header preview includes explicit model & Ctrl+C hint')
+pcall(os.remove, tmp_settings)
+
+-- 7b. Ctrl+C Interrupt Floating Sub-Window: `/model` + `<CR>` switches model & reprints header; `c` cancels; `<C-CR>` sends custom prompt!
+local hdr_reprinted = nil
+local sent_interrupt_text = nil
+local canceled_interrupt = false
+local cur_int_model = '<default>'
+local float_ctx = fix.open_interrupt_prompt_float({
+  title = '测试中断',
+  model = cur_int_model,
+  conversation_id = 'conv-ana-live',
+  get_model = function()
+    return cur_int_model
+  end,
+  on_model_selected = function(pm)
+    cur_int_model = pm.id
+  end,
+  on_header_reprinted = function(lines, pm)
+    hdr_reprinted = { lines = lines, model = pm.id }
+  end,
+  on_send = function(txt)
+    sent_interrupt_text = txt
+  end,
+  on_cancel = function()
+    canceled_interrupt = true
+  end,
+})
+-- Type `/model` in float buffer and press `<CR>` -> opens model picker -> press `j` (`gemini-4-neon-high`) -> `<CR>` -> reprints header!
+vim.api.nvim_buf_set_lines(float_ctx.buf, 0, -1, false, { '/model' })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(vim.bo[vim.api.nvim_get_current_buf()].filetype, 'majiang_bug_model_picker', 'Typing /model + <CR> in Ctrl+C float opens model picker')
+vim.api.nvim_feedkeys('j', 'x', false)
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<CR>', true, false, true), 'x', false)
+assert_eq(cur_int_model, 'gemini-4-neon-high', 'Selecting model in /model switcher updates active model')
+assert_true(hdr_reprinted ~= nil and hdr_reprinted.model == 'gemini-4-neon-high', 'Switching model via /model triggers header reprint')
+assert_true(table.concat(hdr_reprinted.lines, '\n'):find('gemini-4-neon-high', 1, true) ~= nil, 'Reprinted header contains newly selected model')
+-- Now press `c` in Normal mode to cancel float!
+vim.api.nvim_feedkeys('c', 'x', false)
+assert_eq(canceled_interrupt, true, 'Pressing c in Normal mode cancels Ctrl+C floating prompt')
+
+-- Open float again, type custom prompt, hit `<C-CR>` -> triggers on_send!
+local float_ctx2 = fix.open_interrupt_prompt_float({
+  title = '测试中断2',
+  model = cur_int_model,
+  on_send = function(txt)
+    sent_interrupt_text = txt
+  end,
+})
+vim.api.nvim_buf_set_lines(float_ctx2.buf, 0, -1, false, { '请改用更稳妥的方案继续' })
+vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes('<C-CR>', true, false, true), 'x', false)
+assert_eq(sent_interrupt_text, '请改用更稳妥的方案继续', 'Pressing <C-CR> in Ctrl+C float sends typed prompt')
+
+-- 7c. Real `:term` created by `run_in_term` has `bufhidden == 'hide'` so switching directories/buffers does NOT wipe or kill it!
+fix.set_hooks({})
+local real_done_ok = nil
+local term_ctx = fix._run_in_term({ 'sh', '-c', 'sleep 0.25; echo ALIVE_OK' }, '后台存活测试', function(ok)
+  real_done_ok = ok
+end, {})
+assert_true(term_ctx and vim.api.nvim_buf_is_valid(term_ctx.term_buf), 'Real :term buffer created')
+assert_eq(vim.bo[term_ctx.term_buf].bufhidden, 'hide', 'Real :term buffer sets bufhidden=hide so switching dirs does not wipe it')
+assert_eq(vim.bo[term_ctx.term_buf].buflisted, true, 'Real :term buffer is listed')
+-- Switch current window to another directory/buffer while job runs -> term_buf stays valid & job completes with exit 0!
+vim.cmd('enew')
+assert_true(vim.api.nvim_buf_is_valid(term_ctx.term_buf), 'Switching away from :term buffer keeps it alive in background')
+vim.wait(2000, function()
+  return real_done_ok ~= nil
+end, 30)
+assert_eq(real_done_ok, true, 'Background :term job finished cleanly with exit 0 after buffer switch')
+
+-- 7d. Failure reason appended to bottom of prompt file & re-opens prompt page when analysis fails!
+local fail_prompt_file = vim.fs.joinpath(tmpdir, 'fail_test_prompt.md')
+local ff = io.open(fail_prompt_file, 'w')
+ff:write('原始分析提示词内容\n')
+ff:close()
+fix.append_failure_reason_to_prompt(fail_prompt_file, 'simulated network timeout (exitCode=1)')
+local fcheck = io.open(fail_prompt_file, 'r')
+local ftxt = fcheck:read('*a')
+fcheck:close()
+assert_true(ftxt:find('原始分析提示词内容', 1, true) ~= nil, 'Original prompt content preserved on failure')
+assert_true(ftxt:find('> ❌ 执行失败', 1, true) ~= nil and ftxt:find('simulated network timeout', 1, true) ~= nil, 'Failure reason appended to the very end of prompt file')
+
+-- Cleanup lock & temp files
 fix.release_lock()
 assert_eq(vim.fn.filereadable(tmplock), 0, 'Lock file cleanly removed on release_lock')
+pcall(os.remove, tmpexit)
 mb.stop_timers()
 vim.fn.delete(tmpdir, 'rf')
 print('majiang_bug_fix_spec: ALL CHECKS PASSED!')

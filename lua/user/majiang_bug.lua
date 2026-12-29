@@ -21,7 +21,7 @@ local VIEW_IN_PAGE_TAG = '[在页面中查看]'
 local JUMP_GAME_SCENE_TAG = '[查看游戏中表现]'
 local AI_ANALYZE_TAG = '[AI分析]'
 local DEFAULT_PAGE_LIMIT = 50
-local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧复选框（☐未选 / ☑已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter（或 <leader>+回车）提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
+local FIX_OP_HELP_LINE = '> 操作说明：在任意 Bug 范围内按 - 或 = 切换左侧大复选框（╭───╮未选 / ┏━✔━┓已选）；Alt+n/p 跳转临近 Bug 标题；Tab 切换状态或排序；回车或 Ctrl+] 触发所有按钮及进入详情；Ctrl+Enter（或 <leader>+回车）提交状态；[c/]c 跳转未提交；Ctrl+r 分页刷新。'
 local FIX_STATUS_HELP_LINE = '> 状态说明：[待确认]玩家新提交待主人确认 | [待处理]已确认待排查 | [等待修复]已定位待修复 | [处理中]正在修复中 | [等待验收]已修复待验收 | [已验收]验收通过 | [已关闭]无需修复/已归档 | [delete]永久删除工单'
 
 local STATUS_CYCLE = {
@@ -566,12 +566,74 @@ function M.setup_highlights()
     italic = true,
   })
   vim.api.nvim_set_hl(0, 'MajiangBugCheckOn', {
-    fg = '#4ade80',
+    fg = '#ffffff',
+    bg = '#15803d',
+    ctermfg = 'White',
+    ctermbg = 'Green',
     bold = true,
   })
   vim.api.nvim_set_hl(0, 'MajiangBugCheckOff', {
-    fg = '#64748b',
+    fg = '#94a3b8',
+    bg = '#1e293b',
+    ctermfg = 'Gray',
+    ctermbg = 'DarkGray',
+    bold = true,
   })
+  vim.api.nvim_set_hl(0, 'MajiangBugBoxOn', {
+    fg = '#ffffff',
+    bg = '#15803d',
+    ctermfg = 'White',
+    ctermbg = 'Green',
+    bold = true,
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugBoxOnBottom', {
+    fg = '#bbf7d0',
+    bg = '#15803d',
+    ctermfg = 'White',
+    ctermbg = 'Green',
+    bold = true,
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugBoxOff', {
+    fg = '#94a3b8',
+    bg = '#1e293b',
+    ctermfg = 'Gray',
+    ctermbg = 'DarkGray',
+    bold = true,
+  })
+  vim.api.nvim_set_hl(0, 'MajiangBugBoxAccent', {
+    fg = '#4ade80',
+    ctermfg = 'Green',
+    bold = true,
+  })
+end
+
+function M.get_bug_checkbox_visual(bufnr, bug_id)
+  if not bufnr or not vim.api.nvim_buf_is_valid(bufnr) then
+    return nil
+  end
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+  local pat = '^#' .. tostring(bug_id) .. '%[%d+%]'
+  for i, line in ipairs(lines) do
+    if line:match(pat) then
+      local marks = vim.api.nvim_buf_get_extmarks(bufnr, NS, { i - 1, 0 }, { i - 1, 0 }, { details = true })
+      for _, m in ipairs(marks) do
+        local det = m[4]
+        if det and type(det.virt_text) == 'table' and det.virt_text_pos == 'inline' then
+          local txt = ''
+          for _, chunk in ipairs(det.virt_text) do
+            txt = txt .. tostring(chunk[1] or '')
+          end
+          if txt:find('✔', 1, true) then
+            return 'checked', i, txt
+          elseif txt:find('╭', 1, true) then
+            return 'unchecked', i, txt
+          end
+        end
+      end
+      return nil, i, ''
+    end
+  end
+  return nil, nil, ''
 end
 
 function M.apply_buffer_highlights(bufnr)
@@ -598,23 +660,35 @@ function M.apply_buffer_highlights(bufnr)
     end
   end
 
+  local cur_bug_id = nil
+  local cur_bug_checked = false
+
   for i, line in ipairs(lines) do
     local row0 = i - 1
     if line:match('^#%s*%[按.-排序%]') then
+      cur_bug_id = nil
+      cur_bug_checked = false
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, { end_col = #line, hl_group = 'MajiangBugSortBar', priority = 180 })
       hl_pattern(row0, line, '%[AI分析%]', 'MajiangBugAiAction')
     elseif line:match('^>%s*操作说明：') or line:match('^>%s*状态说明：') then
+      cur_bug_id = nil
+      cur_bug_checked = false
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, { end_col = #line, hl_group = 'MajiangBugHelpDesc', priority = 170 })
+    elseif line == '' then
+      cur_bug_id = nil
+      cur_bug_checked = false
     elseif line:match('^#%d+%[%d+%]') then
       hl_pattern(row0, line, '^#%d+%[%d+%]', 'MajiangBugId')
       hl_pattern(row0, line, '%[%d+%*新回复%]', 'MajiangBugNewReply')
       hl_pattern(row0, line, '%[未提交%]', 'MajiangBugUncommitted')
       if is_fix_index then
-        local bid = tonumber(line:match('^#(%d+)%[%d+%]'))
-        local checked = bid and runtime.fix_selected_ids[bid] == true
+        cur_bug_id = tonumber(line:match('^#(%d+)%[%d+%]'))
+        cur_bug_checked = cur_bug_id ~= nil and runtime.fix_selected_ids[cur_bug_id] == true
         vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
-          sign_text = checked and '☑' or '☐',
-          sign_hl_group = checked and 'MajiangBugCheckOn' or 'MajiangBugCheckOff',
+          virt_text = cur_bug_checked
+              and { { '┏━✔━┓', 'MajiangBugBoxOn' }, { ' ', 'Normal' } }
+            or { { '╭───╮', 'MajiangBugBoxOff' }, { ' ', 'Normal' } },
+          virt_text_pos = 'inline',
           priority = 250,
         })
       end
@@ -626,6 +700,15 @@ function M.apply_buffer_highlights(bufnr)
       end
       hl_pattern(row0, line, '%[浏览器打开%]', 'MajiangBugAction')
       hl_pattern(row0, line, '%[查看游戏中表现%]', 'MajiangBugJumpScene')
+      if is_fix_index and cur_bug_id then
+        vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
+          virt_text = cur_bug_checked
+              and { { '┗━━━┛', 'MajiangBugBoxOnBottom' }, { ' ', 'Normal' } }
+            or { { '╰───╯', 'MajiangBugBoxOff' }, { ' ', 'Normal' } },
+          virt_text_pos = 'inline',
+          priority = 250,
+        })
+      end
     elseif line:sub(1, #REPLY_MARKER) == REPLY_MARKER then
       vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
         end_col = #REPLY_MARKER,
@@ -648,6 +731,14 @@ function M.apply_buffer_highlights(bufnr)
       end
       hl_pattern(row0, line, '%[在页面中查看%]', 'MajiangBugAction')
       hl_pattern(row0, line, '%[查看游戏中表现%]', 'MajiangBugJumpScene')
+    elseif is_fix_index and cur_bug_id then
+      vim.api.nvim_buf_set_extmark(bufnr, NS, row0, 0, {
+        virt_text = cur_bug_checked
+            and { { '┃', 'MajiangBugBoxAccent' }, { '     ', 'Normal' } }
+          or { { '      ', 'Normal' } },
+        virt_text_pos = 'inline',
+        priority = 240,
+      })
     end
   end
 end
@@ -1958,7 +2049,7 @@ local function attach_index_buffer(bufnr)
 
   if runtime.fix_mode then
     pcall(function()
-      vim.wo.signcolumn = 'yes:2'
+      vim.wo.signcolumn = 'no'
     end)
   end
 
@@ -2497,32 +2588,20 @@ end
 
 function M.open(opts)
   opts = opts or {}
-  runtime.fix_mode = false
-  runtime.fix_selected_ids = {}
-  runtime.saved_index_view = nil
-  runtime.saved_index_bug_offset = 0
-  runtime.last_opened_bug_id = nil
-  runtime.repo_root = opts.repo_root or runtime.repo_root
-  M.init_workspace(opts)
-  M.rebuild_index_from_files()
-  local bufnr = M.open_index_buffer()
-  M.start_timers()
-  M.sync_incremental({ force_render = true })
-  return bufnr
-end
-
-function M.open_fix(opts)
-  opts = opts or {}
-  local fixer = require('user.majiang_bug_fix')
-  local ok, lock_err = fixer.acquire_lock(opts)
-  if not ok then
-    vim.notify('[majiang bug fix] ❌ ' .. tostring(lock_err), vim.log.levels.ERROR)
-    if opts.throw_on_lock_error then
-      error(tostring(lock_err))
+  local enable_fix = (opts.fix_mode ~= false)
+  if enable_fix then
+    local fixer = require('user.majiang_bug_fix')
+    local ok, lock_err = fixer.acquire_lock(opts)
+    if not ok then
+      vim.notify('[majiang bug pull] ❌ ' .. tostring(lock_err), vim.log.levels.ERROR)
+      if opts.throw_on_lock_error then
+        error(tostring(lock_err))
+      end
+      return nil, lock_err
     end
-    return nil, lock_err
+    fixer.configure_session(opts)
   end
-  runtime.fix_mode = true
+  runtime.fix_mode = enable_fix
   runtime.fix_selected_ids = {}
   runtime.saved_index_view = nil
   runtime.saved_index_bug_offset = 0
@@ -2534,6 +2613,10 @@ function M.open_fix(opts)
   M.start_timers()
   M.sync_incremental({ force_render = true })
   return bufnr
+end
+
+function M.open_fix(opts)
+  return M.open(vim.tbl_extend('force', opts or {}, { fix_mode = true }))
 end
 
 function M.sync_headless(opts)
@@ -2559,11 +2642,11 @@ function M.setup()
 
   vim.api.nvim_create_user_command('MajiangBugPull', function()
     M.open({})
-  end, { desc = '增量拉取并打开 Majiang Bug 管理列表' })
+  end, { desc = '增量拉取并打开 Majiang Bug 批量勾选与 AI 全流程修复工作区（单实例锁）' })
 
   vim.api.nvim_create_user_command('MajiangBugFix', function()
-    M.open_fix({})
-  end, { desc = '启动 Majiang Bug 批量勾选与 AI 全流程修复（单实例锁）' })
+    M.open({})
+  end, { desc = '兼容别名：打开统一的 Majiang Bug Pull 修复工作区' })
 
   vim.api.nvim_create_user_command('MajiangBugRefresh', function()
     if not runtime.dir then
