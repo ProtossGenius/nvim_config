@@ -37,6 +37,9 @@ require('user.luabind').setup()
 
 -- Load plugins
 require('lazy').setup('user.plugins', {
+  rocks = {
+    enabled = false,
+  },
   checker = {
     enabled = true,
     notify = false,
@@ -126,8 +129,11 @@ if vim.fn.executable('fcitx-remote') == 1 then
   vim.api.nvim_create_autocmd("InsertLeave", {
     callback = function()
       local handle = io.popen("fcitx-remote")
-      local status = handle:read("*a")
-      handle:close()
+      local status = ""
+      if handle then
+        status = handle:read("*a") or ""
+        handle:close()
+      end
       if string.match(status, "^2") then -- Fcitx status 2 means active Chinese IME
         fcitx_status = "zh"
       else
@@ -193,13 +199,6 @@ if vim.fn.has('macunix') == 1 and vim.fn.executable('im-select') == 1 then
     end,
   })
 end
-
--- 开启折行显示
-vim.opt.wrap = true
--- 优化折行体验：不在单词中间断开
-vim.opt.linebreak = true
--- 配合 linebreak，设置折行后的缩进与上一行对齐
-vim.opt.breakindent = true
 
 -- Automatically start JDTLS if launched in a Java project with pom.xml at the root
 local function check_java_project_autostart()

@@ -89,4 +89,55 @@ support.expect_equal('signatureHelp normal call payload', called_with.result, { 
 -- Restore
 vim.lsp.handlers["textDocument/signatureHelp"] = original_handler
 
+-- Test JDTLS + Lombok Flexible Constructor Bodies (4195411) false-positive filter
+local original_publish = vim.lsp.handlers["textDocument/publishDiagnostics"]
+local published_diags = nil
+vim.lsp.handlers["textDocument/publishDiagnostics"] = function(_, result)
+  published_diags = result and result.diagnostics or nil
+end
+
+package.loaded['user.lsp'] = nil
+user_lsp = require('user.lsp')
+local publish_wrapper = vim.lsp.handlers["textDocument/publishDiagnostics"]
+
+local java_test_file = vim.fn.tempname() .. '_LombokDiagTest.java'
+vim.fn.writefile({
+  'package com.example;',
+  'import lombok.RequiredArgsConstructor;',
+  '@RequiredArgsConstructor',
+  'public class LombokDiagTest {',
+  '  private final String name;',
+  '  public LombokDiagTest() {',
+  '    int x = 1;',
+  '    super();',
+  '  }',
+  '}',
+}, java_test_file)
+local java_uri = vim.uri_from_fname(java_test_file)
+
+published_diags = nil
+publish_wrapper(nil, {
+  uri = java_uri,
+  diagnostics = {
+    {
+      code = '4195411',
+      message = "The Java feature 'Flexible Constructor Bodies' is only available with source level 25 and above",
+      range = { start = { line = 2, character = 0 }, ['end'] = { line = 2, character = 24 } },
+      severity = 1,
+    },
+    {
+      code = '4195411',
+      message = "The Java feature 'Flexible Constructor Bodies' is only available with source level 25 and above",
+      range = { start = { line = 7, character = 4 }, ['end'] = { line = 7, character = 12 } },
+      severity = 1,
+    },
+  },
+}, nil, nil)
+
+support.expect_equal('lombok annotation 4195411 false positive is filtered while real constructor error remains', #(published_diags or {}), 1)
+support.expect_equal('remaining 4195411 diagnostic is on real constructor line', published_diags and published_diags[1].range.start.line, 7)
+
+vim.fn.delete(java_test_file)
+vim.lsp.handlers["textDocument/publishDiagnostics"] = original_publish
+
 support.flush()

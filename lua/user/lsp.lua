@@ -5,6 +5,109 @@ vim.diagnostic.config({
   severity_sort = true, -- Show highest severity diagnostic (Error over Warning) on the same line
 })
 
+local LOMBOK_CTOR_ANNOTATION_PATTERNS = {
+  '@[%w_%.]*RequiredArgsConstructor%f[^%w_]',
+  '@[%w_%.]*AllArgsConstructor%f[^%w_]',
+  '@[%w_%.]*NoArgsConstructor%f[^%w_]',
+  '@[%w_%.]*Data%f[^%w_]',
+  '@[%w_%.]*Value%f[^%w_]',
+  '@[%w_%.]*Builder%f[^%w_]',
+  '@[%w_%.]*SuperBuilder%f[^%w_]',
+}
+
+local function has_lombok_ctor_annotation(text)
+  if type(text) ~= 'string' or text == '' then
+    return false
+  end
+  for _, pat in ipairs(LOMBOK_CTOR_ANNOTATION_PATTERNS) do
+    if text:match(pat) then
+      return true
+    end
+  end
+  return false
+end
+
+local function is_jdtls_lombok_flexible_ctor_false_positive(uri, diag)
+  if not diag then
+    return false
+  end
+  local is_4195411 = tostring(diag.code or '') == '4195411'
+    or (type(diag.message) == 'string' and diag.message:find('Flexible Constructor Bodies', 1, true) ~= nil)
+  if not is_4195411 then
+    return false
+  end
+
+  local start_line = diag.range and diag.range.start and diag.range.start.line
+  if type(start_line) ~= 'number' or start_line < 0 then
+    return false
+  end
+
+  local lines = nil
+  if type(uri) == 'string' and uri ~= '' then
+    local bufnr = vim.uri_to_bufnr(uri)
+    if bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
+      local from = math.max(0, start_line - 10)
+      lines = vim.api.nvim_buf_get_lines(bufnr, from, start_line + 2, false)
+      local target_line = vim.api.nvim_buf_get_lines(bufnr, start_line, start_line + 1, false)[1] or ''
+      if has_lombok_ctor_annotation(target_line) then
+        return true
+      end
+      -- Also handle when ECJ anchors the diagnostic on the annotated class header line
+      if target_line:match('%f[%w_]class%s+[%w_]') or target_line:match('%f[%w_]enum%s+[%w_]') then
+        return has_lombok_ctor_annotation(table.concat(lines, '\n'))
+      end
+      return false
+    elseif uri:sub(1, 7) == 'file://' then
+      local filepath = vim.uri_to_fname(uri)
+      local ok, disk_lines = pcall(vim.fn.readfile, filepath, '', start_line + 2)
+      if ok and type(disk_lines) == 'table' then
+        local target_line = disk_lines[start_line + 1] or ''
+        if has_lombok_ctor_annotation(target_line) then
+          return true
+        end
+        if target_line:match('%f[%w_]class%s+[%w_]') or target_line:match('%f[%w_]enum%s+[%w_]') then
+          local slice = {}
+          for idx = math.max(1, start_line - 9), math.min(#disk_lines, start_line + 1) do
+            table.insert(slice, disk_lines[idx])
+          end
+          return has_lombok_ctor_annotation(table.concat(slice, '\n'))
+        end
+      end
+    end
+  end
+
+  return false
+end
+
+-- Filter known Eclipse JDT 3.48+ / Lombok false-positive Java 25 constructor diagnostic (eclipse.jdt.ls#3930)
+local original_publish_diagnostics = vim.lsp.handlers["textDocument/publishDiagnostics"]
+vim.lsp.handlers["textDocument/publishDiagnostics"] = function(err, result, ctx, config)
+  if result and type(result.diagnostics) == 'table' and #result.diagnostics > 0 then
+    local client = ctx and ctx.client_id and vim.lsp.get_client_by_id(ctx.client_id)
+    if not client or client.name == 'jdtls' then
+      local filtered = nil
+      for i, diag in ipairs(result.diagnostics) do
+        if is_jdtls_lombok_flexible_ctor_false_positive(result.uri, diag) then
+          if not filtered then
+            filtered = {}
+            for j = 1, i - 1 do
+              table.insert(filtered, result.diagnostics[j])
+            end
+          end
+        elseif filtered then
+          table.insert(filtered, diag)
+        end
+      end
+      if filtered then
+        result = vim.tbl_extend('force', result, { diagnostics = filtered })
+      end
+    end
+  end
+  if original_publish_diagnostics then
+    return original_publish_diagnostics(err, result, ctx, config)
+  end
+end
+
 -- Silently handle and ignore LSP signature help RPC errors (such as Java's ClassCastException)
 local original_sig_help_handler = vim.lsp.handlers["textDocument/signatureHelp"]
 vim.lsp.handlers["textDocument/signatureHelp"] = function(err, result, ctx, config)

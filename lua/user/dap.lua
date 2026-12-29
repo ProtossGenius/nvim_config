@@ -398,6 +398,8 @@ local function config_path(path_or_bufnr)
   return vim.fs.joinpath(root, '.nvim-dap.json')
 end
 
+M.config_path = config_path
+
 local function placeholder_vars(path_or_bufnr)
   local project = require('user.project')
   local source_bufnr = source_context_buf(path_or_bufnr)
@@ -415,7 +417,7 @@ end
 local function expand_placeholders(value, vars)
   if type(value) == 'string' then
     return (value:gsub('%${([%w_]+)}', function(name)
-      return vars[name] or '${' .. name .. '}'
+      return vars[name] or ('${' .. name .. '}')
     end))
   end
 
@@ -581,6 +583,13 @@ function M.edit_config(path_or_bufnr)
   local root = project.root(path)
   local file = vim.fs.joinpath(root, '.nvim-dap.json')
 
+  if vim.fn.filereadable(file) == 1 then
+    if vim.fs.normalize(vim.api.nvim_buf_get_name(0)) ~= vim.fs.normalize(file) then
+      vim.cmd('edit ' .. vim.fn.fnameescape(file))
+    end
+    return
+  end
+
   local data
   local cmake_file = vim.fs.joinpath(root, 'CMakeLists.txt')
   local pom_file = vim.fs.joinpath(root, 'pom.xml')
@@ -669,25 +678,13 @@ function M.edit_config(path_or_bufnr)
     formatted = encoded
   end
   vim.fn.writefile(vim.split(formatted, '\n', { plain = true }), file)
+  if vim.fs.normalize(vim.api.nvim_buf_get_name(0)) ~= vim.fs.normalize(file) then
+    vim.cmd('edit ' .. vim.fn.fnameescape(file))
+  end
 end
 
-function M.start(path_or_bufnr)
-  local file = config_path(path_or_bufnr)
-  if vim.fn.filereadable(file) == 0 then
-    vim.notify('No debug configurations found in ' .. file, vim.log.levels.WARN)
-    return
-  end
-
-  local content = table.concat(vim.fn.readfile(file), '\n')
-  local ok, data = pcall(vim.json.decode, content)
-  if not ok or type(data) ~= 'table' or not data.configurations or #data.configurations == 0 then
-    vim.notify('Invalid or empty debug configurations in ' .. file, vim.log.levels.WARN)
-    return
-  end
-
-  local configurations = data.configurations
-  local vars = placeholder_vars(path_or_bufnr)
-  local expanded = expand_placeholders(configurations[1], vars)
+local function launch_expanded_config(raw_config, vars, path_or_bufnr)
+  local expanded = expand_placeholders(raw_config, vars)
 
   if expanded.type == 'java' and not prepare_java_dap(path_or_bufnr) then
     return
@@ -708,6 +705,39 @@ function M.start(path_or_bufnr)
 
   local dap = require('dap')
   dap.run(expanded)
+end
+
+function M.start(path_or_bufnr)
+  local file = config_path(path_or_bufnr)
+  if vim.fn.filereadable(file) == 0 then
+    vim.notify('No debug configurations found in ' .. file, vim.log.levels.WARN)
+    return
+  end
+
+  local content = table.concat(vim.fn.readfile(file), '\n')
+  local ok, data = pcall(vim.json.decode, content)
+  if not ok or type(data) ~= 'table' or not data.configurations or #data.configurations == 0 then
+    vim.notify('Invalid or empty debug configurations in ' .. file, vim.log.levels.WARN)
+    return
+  end
+
+  local configurations = data.configurations
+  local vars = placeholder_vars(path_or_bufnr)
+  if #configurations == 1 then
+    launch_expanded_config(configurations[1], vars, path_or_bufnr)
+    return
+  end
+
+  vim.ui.select(configurations, {
+    prompt = 'Select debug configuration',
+    format_item = function(cfg)
+      return string.format('%s (%s: %s)', cfg.name or 'Unnamed', cfg.type or '?', cfg.request or '?')
+    end,
+  }, function(choice)
+    if choice then
+      launch_expanded_config(choice, vars, path_or_bufnr)
+    end
+  end)
 end
 
 return M

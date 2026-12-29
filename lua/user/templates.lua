@@ -49,6 +49,7 @@ function M.generate_template()
   local date = get_date()
 
   local lines = {}
+  local go_pkg = nil
 
   if ext == "java" then
     table.insert(lines, "/**")
@@ -68,10 +69,10 @@ function M.generate_template()
     table.insert(lines, "// @date " .. date)
     table.insert(lines, "")
     local dir_name = vim.fn.fnamemodify(filepath, ":h:t")
-    local pkg = (dir_name == "." or dir_name == "") and "main" or dir_name
-    table.insert(lines, "package " .. pkg)
+    go_pkg = (dir_name == "." or dir_name == "") and "main" or dir_name
+    table.insert(lines, "package " .. go_pkg)
     table.insert(lines, "")
-    if pkg == "main" then
+    if go_pkg == "main" then
       table.insert(lines, 'import "fmt"')
       table.insert(lines, "")
       table.insert(lines, "func main() {")
@@ -151,11 +152,11 @@ function M.generate_template()
     vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
     if ext == "java" then
       vim.api.nvim_win_set_cursor(0, { #lines - 1, 0 })
-    elseif ext == "go" and pkg == "main" then
+    elseif ext == "go" and go_pkg == "main" then
       vim.api.nvim_win_set_cursor(0, { #lines - 1, 4 })
     elseif ext == "py" then
       vim.api.nvim_win_set_cursor(0, { 5, 8 })
-    elseif ext == "rs" or ext == "c" or ext == "cpp" then
+    elseif ext == "rs" or ext == "c" or ext == "cpp" or ext == "cc" or ext == "cxx" then
       vim.api.nvim_win_set_cursor(0, { #lines - 2, 4 })
     end
   end

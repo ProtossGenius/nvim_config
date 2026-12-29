@@ -1,8 +1,11 @@
 ; inherits: xml
 
-((tag
-   (start_tag
-     (tag_name) @tag_name)
-   (content) @injection.content)
- (#any-of? @tag_name "select" "insert" "update" "delete" "sql")
- (#set! injection.language "sql"))
+; MyBatis Mapper SQL statements and dynamic SQL blocks
+((element
+  (STag
+    (Name) @_name)
+  (content) @injection.content)
+  (#any-of? @_name
+    "select" "insert" "update" "delete" "sql"
+    "if" "where" "set" "foreach" "when" "otherwise" "trim")
+  (#set! injection.language "sql"))

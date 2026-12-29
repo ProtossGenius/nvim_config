@@ -556,7 +556,8 @@ function M.search(opts)
   end
 
   -- Dynamic finder that filters cache instantly and queries jdtls in background
-  local finder = finders.new_dynamic({
+  local finder
+  finder = finders.new_dynamic({
     fn = function(prompt)
       prompt = prompt or ''
       local filtered = M.filter_entries(prompt, M._cache, M._state.package_priorities)

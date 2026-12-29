@@ -18,7 +18,7 @@ The generated installer embeds:
   - this Neovim config
   - lazy.nvim plugin downloads
   - Mason packages and registries
-  - nvim-java managed runtime data
+  - local JDKs under ~/.jdks if present
   - optional site/ runtime data if present
 
 Running the generated install.sh will:

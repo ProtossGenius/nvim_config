@@ -119,10 +119,29 @@ local function patch_treesitter_get_range()
   end
 end
 
+local function patch_treesitter_xml_injections()
+  if not (vim.treesitter and vim.treesitter.query and type(vim.treesitter.query.get_files) == 'function') then
+    return
+  end
+
+  local original_get_files = vim.treesitter.query.get_files
+  vim.treesitter.query.get_files = function(lang, query_name, is_included)
+    local files = original_get_files(lang, query_name, is_included)
+    if lang == 'xml' and query_name == 'injections' and type(files) == 'table' then
+      return vim.tbl_filter(function(path)
+        return not path:find('mybatis%-xml%.nvim/queries/xml/injections%.scm$')
+      end, files)
+    end
+    return files
+  end
+end
+
 function M.setup()
   if not vim.tbl_islist and vim.islist then
     vim.tbl_islist = vim.islist
   end
+
+  patch_treesitter_xml_injections()
 
   if vim.fn.has('nvim-0.12') == 1 then
     patch_helptags_without_vimdoc_parser()

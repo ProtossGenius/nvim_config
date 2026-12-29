@@ -39,7 +39,9 @@ opt.timeout = true
 opt.timeoutlen = 400
 opt.scrolloff = 8 -- Lines of context around the cursor
 opt.sidescrolloff = 8
-opt.wrap = false -- Disable line wrapping
+opt.wrap = true -- Enable line wrapping
+opt.linebreak = true -- Avoid wrapping in the middle of words
+opt.breakindent = true -- Preserve indentation on wrapped lines
 opt.whichwrap:append('<,>,[,],h,l')
 
 -- Performance

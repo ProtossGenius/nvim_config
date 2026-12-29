@@ -112,22 +112,22 @@
   - `:DebugConfigEdit`：创建/编辑项目级调试配置；
   - `:DebugToggleBreakpoint`：切换当前源码行断点；
   - `:DapAttach 5005`：按端口附加到本机 Java 进程，默认连接 `127.0.0.1:{port}`。
-- **自定义 DAP leader 键默认关闭**：为了便于隔离 `nvim-dap` / `nvim-java` 本身的问题，仓库默认不再注册 `SPC d*` / `SPC D*` / `<CR>` 这些自定义 DAP 键位。
-- **如需临时恢复旧键位**：可手动执行 `:lua require('user.dap_keymaps').setup()`。
-- **调试面板**：现在只保留两个普通 split 面板：最下层是 output，上一层是 locals；断点停住时如果当前焦点在 DAP 面板里，会先切回源码窗口，避免把 locals/output 面板直接替换成源码页。
-- **弹窗动作**：
-  - 这些动作仍由 `lua/user/dap_ui.lua` 提供，但默认不再绑定到 `SPC d*`。
-- **LSP 跳到类**：`SPC l c` 会按类名发起 workspace symbol 搜索，并跳到匹配的类定义；在 Java/JDTLS 下也可跳到依赖里的 `.class` 类型。
+- **DAP 快捷键（已默认启用）**：
+  - `SPC d b` / `SPC d B`：切换普通断点 / 带 LSP 与 DAP 补全的悬浮条件断点；
+  - `SPC d c` / `SPC d n` / `SPC d i` / `SPC d o`：继续 / 单步跳过 / 单步进入 / 单步跳出（激活调试会话时在源码窗口按 `<CR>` 可重复上一步动作）；
+  - `SPC d r` / `SPC d q` / `SPC d a`：运行或切换 REPL / 终止调试会话 / 附加调试器；
+  - `SPC d l` / `SPC d t`：打开变量作用域 / 调用栈侧栏；
+  - `SPC D c` / `SPC D e`：从项目 `.nvim-dap.json` 启动调试 / 创建或编辑 `.nvim-dap.json`。
+- **调试面板**：通过 `nvim-dap-ui` 在会话启动/结束时自动打开与关闭，调用栈和断点面板支持按 `<CR>` 或 `o` 直接跳转到源码行。
+- **LSP 跳到类**：`SPC l c` 会按类名发起 workspace symbol 搜索，并跳到匹配的类定义；Java 下还可使用 `SPC j g` 打开支持缓存与包前缀记忆的交互式类搜索（项目源码 + JAR 依赖）。
 - **C/C++ 切换键**：在真实 C/C++ 项目里，`M-y` 和 `<leader>oh` 会切换头文件 / 源文件；`M-h` 改回统一的“切到左侧分屏”。
-- **快捷键文件**：旧的 DAP leader 键仍保留在 `lua/user/dap_keymaps.lua`，但默认不自动加载。
-- **调试配置文件**：项目根目录下会使用隐藏文件 `.nvim-dap.json` 保存配置列表；`:DebugConfigEdit` 首次打开时会自动生成默认配置。
+- **调试配置文件**：项目根目录下会使用隐藏文件 `.nvim-dap.json` 保存配置列表；`:DebugConfigEdit` 首次执行时会自动生成默认配置并打开编辑，后续执行会直接打开已有配置而不会覆盖。
 - **默认模板**：
-  - Java 项目默认生成 `port`（按端口 attach）和 `launch`（按 main class 启动）；
-  - CMake C++ 项目默认生成 `launch` 和 `attach-process`；
-  - 会尽量根据 Maven / Gradle / Eclipse / main class / CMake target 信息生成默认值，并写入 `_detected`；
-  - Java 的 `port` 会直接带上检测到的 `mainClass`，这样可以兼容 `nvim-java` 当前的 Java attach 处理；
-  - Java 的 `port` / `launch` 都要求当前项目已有活动的 `jdtls`，所以先打开一个该项目里的 Java 文件，确认 `:LspInfo` 里有 `jdtls`，再启动调试；
-  - C++ 的 `attach-process` 会先弹出一个搜索框，默认按配置里的进程关键字搜索；只命中一个进程就直接附加，命中多个时会列出线程数和启动参数供选择。
+  - Java 项目默认生成 `Attach port`（按端口 attach）和 `Launch app`（按 main class 启动）；
+  - CMake C++ 项目默认生成 `Launch app` 和 `attach-process`；
+  - 当 `.nvim-dap.json` 存在多个配置项时，`:DebugStart` 会弹出悬浮选择框供选择；
+  - Java 的 `attach` / `launch` 都要求当前项目已有活动的 `jdtls`，所以先打开一个该项目里的 Java 文件，确认 `jdtls` 已附加后再启动调试；
+  - C++ 的 `attach-process` 会按配置里的进程关键字搜索；只命中一个进程就直接附加，命中多个时会弹出选择框。
 
 ## 测试
 
@@ -177,8 +177,7 @@
 
 - `lazy` 插件下载目录；
 - `mason` 下载的 LSP / 工具 / 注册表；
-- `nvim-java` 下载的运行时数据；
-- 若存在，则一并带上 `site` 目录下的本地运行时内容。
+- 若存在，则一并带上 `~/.jdks` 目录下的本地 JDK 以及 `site` 目录下的本地运行时内容。
 
 在另一台机器上直接运行这个 `install.sh`，就会把内容安装到当前用户的 XDG 路径：
 

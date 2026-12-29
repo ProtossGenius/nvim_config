@@ -19,11 +19,12 @@ if not root_dir or root_dir == "" then
 end
 
 -- 2. Define workspace directory for JDTLS
+local data_dir = vim.fn.stdpath("data")
 local project_name = vim.fn.fnamemodify(root_dir, ":t")
-local workspace_dir = home .. "/.local/share/nvim/jdtls-workspace/" .. project_name
+local workspace_dir = data_dir .. "/jdtls-workspace/" .. project_name
 
 -- 3. JDTLS Executable check
-local jdtls_bin = home .. "/.local/share/nvim/mason/bin/jdtls"
+local jdtls_bin = data_dir .. "/mason/bin/jdtls"
 if vim.fn.executable(jdtls_bin) == 0 then
   vim.notify("JDTLS executable not found. Please run :MasonInstall jdtls java-debug-adapter java-test", vim.log.levels.WARN)
   return
@@ -31,7 +32,7 @@ end
 
 -- 4. Locate Debug and Test Bundles (installed via Mason)
 local bundles = {}
-local mason_path = vim.fn.stdpath("data") .. "/mason/packages"
+local mason_path = data_dir .. "/mason/packages"
 
 -- Path for java-debug-adapter
 local debug_bundle_path = mason_path .. "/java-debug-adapter/extension/server/com.microsoft.java.debug.plugin-*.jar"
@@ -58,16 +59,54 @@ if test_bundles ~= "" then
 end
 
 -- 4.5 Locate or download Lombok jar
+local function compare_version_str(a, b)
+  local pa = vim.split(a or "", "[^%d]+", { trimempty = true })
+  local pb = vim.split(b or "", "[^%d]+", { trimempty = true })
+  local len = math.max(#pa, #pb)
+  for i = 1, len do
+    local na = tonumber(pa[i]) or 0
+    local nb = tonumber(pb[i]) or 0
+    if na ~= nb then
+      return na < nb
+    end
+  end
+  return false
+end
+
 local lombok_jar = ""
 local lombok_m2_glob = home .. "/.m2/repository/org/projectlombok/lombok/*/lombok-*.jar"
-local lombok_m2_files = vim.fn.glob(lombok_m2_glob, true)
-if lombok_m2_files ~= "" then
-  local file_list = vim.split(lombok_m2_files, "\n")
-  lombok_jar = file_list[#file_list]
+local lombok_m2_files = vim.fn.glob(lombok_m2_glob, true, true)
+if #lombok_m2_files > 0 then
+  local best_ver = nil
+  for _, candidate in ipairs(lombok_m2_files) do
+    local filename = vim.fn.fnamemodify(candidate, ":t")
+    if not filename:match("%-sources%.jar$")
+      and not filename:match("%-javadoc%.jar$")
+      and not filename:match("%-tests%.jar$")
+    then
+      local ver = filename:match("^lombok%-([%d%.]+)%.") or ""
+      if lombok_jar == "" or compare_version_str(best_ver, ver) then
+        lombok_jar = candidate
+        best_ver = ver
+      end
+    end
+  end
 end
 
 if lombok_jar == "" then
-  local lombok_fallback_dir = home .. "/.local/share/nvim"
+  for _, mason_lombok in ipairs({
+    data_dir .. "/mason/share/jdtls/lombok.jar",
+    mason_path .. "/jdtls/lombok.jar",
+  }) do
+    if vim.fn.filereadable(mason_lombok) == 1 then
+      lombok_jar = mason_lombok
+      break
+    end
+  end
+end
+
+if lombok_jar == "" then
+  local lombok_fallback_dir = data_dir
   local lombok_fallback_path = lombok_fallback_dir .. "/lombok.jar"
   if vim.fn.filereadable(lombok_fallback_path) == 0 then
     vim.notify("Downloading Lombok jar for JDTLS...", vim.log.levels.INFO)
@@ -80,7 +119,9 @@ if lombok_jar == "" then
       "-o", lombok_fallback_path
     })
   end
-  lombok_jar = lombok_fallback_path
+  if vim.fn.filereadable(lombok_fallback_path) == 1 then
+    lombok_jar = lombok_fallback_path
+  end
 end
 
 -- 4.8 Dynamic macOS JVM runtime scanner
@@ -141,8 +182,8 @@ if not runtimes then
     "/usr/lib/jvm/*",
     home .. "/.jdks/*/Contents/Home",
     home .. "/.jdks/*",
-    home .. "/.local/share/nvim/nvim-java/packages/openjdk/*/jdk-*/Contents/Home",
-    home .. "/.local/share/nvim/nvim-java/packages/openjdk/*/jdk-*"
+    data_dir .. "/nvim-java/packages/openjdk/*/jdk-*/Contents/Home",
+    data_dir .. "/nvim-java/packages/openjdk/*/jdk-*"
   }
 
   for _, pattern in ipairs(scan_globs) do
@@ -246,31 +287,24 @@ local config = {
   init_options = {
     bundles = bundles
   },
-  on_attach = function(client, bufnr)
-    -- Initialize DAP (Java Debugger) when LSP attaches
-    jdtls.setup_dap({ hotcodereplace = "auto" })
-    
-    -- standard LSP Keymaps inside java buffers
-    local opts = { silent = true, buffer = bufnr }
-    vim.keymap.set("n", "gD", vim.lsp.buf.declaration, opts)
-    vim.keymap.set("n", "gd", vim.lsp.buf.definition, opts)
-    vim.keymap.set("n", "K", vim.lsp.buf.hover, opts)
-    vim.keymap.set("n", "gi", vim.lsp.buf.implementation, opts)
-    vim.keymap.set("n", "<C-k>", vim.lsp.buf.signature_help, opts)
-    vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, opts)
-    vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, opts)
-    vim.keymap.set("n", "gr", vim.lsp.buf.references, opts)
-    vim.keymap.set("n", "<leader>f", function() vim.lsp.buf.format { async = true } end, opts)
+  on_attach = function(_, attached_bufnr)
+    -- Standard LSP, DAP (`jdtls.setup_dap`), Telescope `gr`, `<leader>l*`, and `<leader>j*`
+    -- keymaps are already attached via `LspAttach` -> `user.lsp.on_attach`.
+    -- Only add non-conflicting Java buffer shortcuts here (do NOT bind `<leader>f`,
+    -- which is the global Find/File group prefix, and do NOT overwrite `gr`).
+    vim.keymap.set("n", "gi", vim.lsp.buf.implementation, { desc = "Go to Implementation", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<C-k>", vim.lsp.buf.signature_help, { desc = "Signature Help", silent = true, buffer = attached_bufnr })
 
-    -- Jdtls specific keymaps
-    vim.keymap.set("n", "<leader>co", jdtls.organize_imports, { desc = "Java: Organize Imports", buffer = bufnr })
-    vim.keymap.set("n", "<leader>ct", jdtls.test_class, { desc = "Java: Test Class", buffer = bufnr })
-    vim.keymap.set("n", "<leader>cn", jdtls.test_nearest_method, { desc = "Java: Test Nearest Method", buffer = bufnr })
-    vim.keymap.set("n", "<leader>cxv", jdtls.extract_variable, { desc = "Java: Extract Variable", buffer = bufnr })
-    vim.keymap.set("v", "<leader>cxv", function() jdtls.extract_variable(true) end, { desc = "Java: Extract Variable", buffer = bufnr })
-    vim.keymap.set("n", "<leader>cxc", jdtls.extract_constant, { desc = "Java: Extract Constant", buffer = bufnr })
-    vim.keymap.set("v", "<leader>cxc", function() jdtls.extract_constant(true) end, { desc = "Java: Extract Constant", buffer = bufnr })
-    vim.keymap.set("n", "<leader>ci", function() require('user.lsp').override_methods() end, { desc = "Java: Override/Implement Methods", buffer = bufnr })
+    -- JDTLS code shortcuts (<leader>c*)
+    vim.keymap.set("n", "<leader>ca", vim.lsp.buf.code_action, { desc = "Java: Code Action", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<leader>co", jdtls.organize_imports, { desc = "Java: Organize Imports", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<leader>ct", jdtls.test_class, { desc = "Java: Test Class", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<leader>cn", jdtls.test_nearest_method, { desc = "Java: Test Nearest Method", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<leader>cxv", jdtls.extract_variable, { desc = "Java: Extract Variable", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("v", "<leader>cxv", function() jdtls.extract_variable(true) end, { desc = "Java: Extract Variable", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<leader>cxc", jdtls.extract_constant, { desc = "Java: Extract Constant", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("v", "<leader>cxc", function() jdtls.extract_constant(true) end, { desc = "Java: Extract Constant", silent = true, buffer = attached_bufnr })
+    vim.keymap.set("n", "<leader>ci", function() require('user.lsp').override_methods() end, { desc = "Java: Override/Implement Methods", silent = true, buffer = attached_bufnr })
   end
 }
 

@@ -58,11 +58,17 @@ def main():
     
     cmd = [jdtls_bin, "-data", temp_dir]
     
-    # Try to locate lombok
+    # Try to locate lombok (exclude -sources/-javadoc/-tests jars)
     lombok_glob = os.path.join(home, ".m2/repository/org/projectlombok/lombok/*/lombok-*.jar")
     import glob
-    lombok_files = glob.glob(lombok_glob)
+    lombok_files = [
+        p for p in glob.glob(lombok_glob)
+        if not p.endswith(("-sources.jar", "-javadoc.jar", "-tests.jar"))
+    ]
     if lombok_files:
+        lombok_files.sort(
+            key=lambda p: [int(x) for x in os.path.basename(p).replace("lombok-", "").replace(".jar", "").split(".") if x.isdigit()]
+        )
         lombok_jar = lombok_files[-1]
         cmd.append(f"--jvm-arg=-javaagent:{lombok_jar}")
         print(f"[*] Lombok jar found and appended: {lombok_jar}")

@@ -46,10 +46,6 @@ def build_column(name: str, col_type: str, nullable: str, key: str) -> dict:
 def fetch_via_pymysql(args):
     import pymysql  # noqa: delay import
 
-    ssl = None
-    if args.skip_ssl:
-        ssl = {"ssl": {"ssl_disabled": True}}
-
     connect_kwargs = dict(
         host=args.host,
         port=args.port,
@@ -92,6 +88,8 @@ def fetch_via_pymysql(args):
 
 
 def fetch_via_cli(args):
+    safe_db = args.database.replace("\\", "\\\\").replace("'", "''")
+    safe_table = args.table.replace("\\", "\\\\").replace("'", "''")
     cmd = [
         "mysql",
         "-h", args.host,
@@ -103,7 +101,7 @@ def fetch_via_cli(args):
         (
             f"SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY "
             f"FROM INFORMATION_SCHEMA.COLUMNS "
-            f"WHERE TABLE_SCHEMA = '{args.database}' AND TABLE_NAME = '{args.table}' "
+            f"WHERE TABLE_SCHEMA = '{safe_db}' AND TABLE_NAME = '{safe_table}' "
             f"ORDER BY ORDINAL_POSITION"
         ),
         args.database,

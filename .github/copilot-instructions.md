@@ -20,7 +20,7 @@ Run commands from the repository root.
 
 - `init.lua` is the entrypoint. It bootstraps `lazy.nvim`, loads `user.options` and `user.keymaps`, then wires the repo's custom modules such as `user.util`, `user.templates`, `user.select`, and `user.printf_highlight`.
 - `lua/user/plugins.lua` is the main integration layer for third-party plugins. Most behavior is either configured there directly or delegated into focused modules under `lua/user/`.
-- LSP behavior is intentionally split: `lua/user/plugins.lua` assembles `lsp-zero`, `mason`, and `nvim-java`; `lua/user/lsp.lua` owns generic `on_attach` keymaps and formatting behavior; `lua/user/java.lua` owns JDTLS runtime detection, mapper-pair navigation, and Java-specific setup.
+- LSP behavior is intentionally split: `lua/user/plugins.lua` assembles `lsp-zero`, `mason`, and `nvim-jdtls` (including the custom `user.mason_registry_jdtls_fix` registry); `ftplugin/java.lua` starts/attaches JDTLS per project; `lua/user/lsp.lua` owns generic `on_attach` keymaps, diagnostic filtering, and formatting behavior; `lua/user/java.lua` owns JDTLS root/runtime helpers, mapper-pair navigation, and Java autostart.
 - File operations cross module boundaries: `lua/user/file_actions.lua` handles create/rename/delete for current buffers and Dirvish entries, while Java renames cooperate with JDTLS so type names, open buffers, and file notifications stay in sync.
 - The config replaces several builtin/editor defaults with custom modules: `lua/user/select.lua` overrides `vim.ui.select`, `lua/user/comment.lua` adds Treesitter-aware commenting/textobjects, `lua/user/templates.lua` auto-populates new files, and `lua/user/llm/*` implements local-provider translation and ask flows.
 

@@ -54,12 +54,14 @@ return {
           {
             mode = { 'n', 'v' },
             { '<leader>b', group = 'Buffer' },
+            { '<leader>c', group = 'Code/Java' },
             { '<leader>f', group = 'Find/File' },
             { '<leader>g', group = 'Git' },
             { '<leader>j', group = 'Java' },
             { '<leader>L', group = 'LLM' },
             { '<leader>l', group = 'LSP' },
             { '<leader>m', group = 'Make/Build' },
+            { '<leader>o', group = 'Open/Outline' },
             { '<leader>p', group = 'Project' },
             { '<leader>t', group = 'Toggle' },
             { '<leader>w', group = 'Window' },
@@ -68,7 +70,7 @@ return {
           {
             mode = 'n',
             { '<leader>d', group = 'Debug/Doc' },
-            { '<leader>o', group = 'Open/Outline' },
+            { '<leader>D', group = 'Debug Config' },
             { '<leader>r', group = 'Rename' },
             { '<leader>s', group = 'Split' },
             {
@@ -642,11 +644,15 @@ return {
         cpp = vim.fn.executable('cppcheck') == 1 and { 'cppcheck' } or {},
       }
 
-      -- Trigger linting on save and on entering buffer
+      -- Trigger linting on save and on entering readable file-backed buffers
       vim.api.nvim_create_autocmd({ 'BufWritePost', 'BufEnter' }, {
         group = vim.api.nvim_create_augroup('UserNvimLint', { clear = true }),
-        callback = function()
-          lint.try_lint()
+        callback = function(args)
+          local bufnr = args.buf or 0
+          local bufname = vim.api.nvim_buf_get_name(bufnr)
+          if vim.bo[bufnr].buftype == '' and bufname ~= '' and vim.fn.filereadable(bufname) == 1 then
+            lint.try_lint()
+          end
         end,
       })
     end,
