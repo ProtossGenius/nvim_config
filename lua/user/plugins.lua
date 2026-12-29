@@ -54,7 +54,6 @@ return {
           {
             mode = { 'n', 'v' },
             { '<leader>b', group = 'Buffer' },
-            { '<leader>c', group = 'Code/Java' },
             { '<leader>f', group = 'Find/File' },
             { '<leader>g', group = 'Git' },
             { '<leader>j', group = 'Java' },
@@ -546,15 +545,7 @@ return {
   },
 
   -- Kept from your original config
-  'voldikss/vim-translator',
   'junegunn/vim-easy-align',
-  --  {
-  --    'fatih/vim-go',
-  --    config = function()
-  --      vim.g.go_fmt_autosave = 0
-  --      vim.g.go_imports_autosave = 0
-  --    end
-  --  },
   'tpope/vim-unimpaired',
   'tpope/vim-surround',
   {

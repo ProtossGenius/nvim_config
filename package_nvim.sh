@@ -65,7 +65,7 @@ mkdir -p "$config_root" "$data_root"
 for entry in "$script_dir"/* "$script_dir"/.*; do
   [ -e "$entry" ] || continue
   name=$(basename "$entry")
-  if [ "$name" != "." ] && [ "$name" != ".." ] && [ "$name" != ".git" ] && [ "$name" != "target" ]; then
+  if [ "$name" != "." ] && [ "$name" != ".." ] && [ "$name" != ".git" ] && [ "$name" != "target" ] && [ "$name" != "test" ]; then
     cp -a "$entry" "$config_root/"
   fi
 done

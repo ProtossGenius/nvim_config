@@ -199,24 +199,3 @@ if vim.fn.has('macunix') == 1 and vim.fn.executable('im-select') == 1 then
     end,
   })
 end
-
--- Automatically start JDTLS if launched in a Java project with pom.xml at the root
-local function check_java_project_autostart()
-  local root_markers = { ".root", ".project", ".git", "pom.xml" }
-  local matches = vim.fs.find(root_markers, { upward = true, path = vim.fn.getcwd() })
-  if #matches > 0 then
-    local root_dir = vim.fs.dirname(matches[1])
-    local pom_path = vim.fs.joinpath(root_dir, "pom.xml")
-    if vim.fn.filereadable(pom_path) == 1 then
-      -- Use a system temporary path so we NEVER pollute the workspace
-      local temp_java = vim.fs.normalize(vim.fn.tempname() .. "_autostart.java")
-      local bufnr = vim.fn.bufadd(temp_java)
-      vim.fn.bufload(bufnr)
-      vim.bo[bufnr].filetype = "java"
-      vim.bo[bufnr].bufhidden = "hide"
-      vim.bo[bufnr].buflisted = false
-    end
-  end
-end
-
-check_java_project_autostart()

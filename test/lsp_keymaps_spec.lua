@@ -47,6 +47,9 @@ local fake_jdtls_client = {
 user_lsp.on_attach(fake_jdtls_client, 0)
 support.expect_equal('java override mapping desc', vim.fn.maparg('<leader>ji', 'n', false, true).desc, 'Java: Override/Implement methods')
 support.expect_equal('java find class mapping desc', vim.fn.maparg('<leader>jg', 'n', false, true).desc, 'Java: Find class (project + JAR)')
+support.expect_equal('java visual extract variable mapping desc', vim.fn.maparg('<leader>jv', 'x', false, true).desc, 'Java: Extract variable')
+support.expect_equal('java toggle interface/impl M-y mapping desc', vim.fn.maparg('<M-y>', 'n', false, true).desc, 'Java: Toggle interface/implementation')
+support.expect_equal('java toggle interface/impl leader oh mapping desc', vim.fn.maparg('<leader>oh', 'n', false, true).desc, 'Java: Toggle interface/implementation')
 
 vim.fn.setpos("'<", { 0, 1, 1, 0 })
 vim.fn.setpos("'>", { 0, 2, 7, 0 })

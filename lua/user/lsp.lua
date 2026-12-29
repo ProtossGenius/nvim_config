@@ -449,9 +449,7 @@ local function change_java_runtime()
     return
   end
 
-  local config = user_java.jdtls_config()
-  local runtimes = config and config.settings and config.settings.java
-    and config.settings.java.configuration and config.settings.java.configuration.runtimes
+  local runtimes = user_java.get_runtimes()
   if not runtimes or #runtimes == 0 then
     vim.notify('No Java runtimes detected.', vim.log.levels.WARN)
     return
@@ -464,8 +462,8 @@ local function change_java_runtime()
       return item.name .. ' — ' .. item.path .. marker
     end,
   }, function(choice)
-    if choice then
-      vim.notify('Selected runtime: ' .. choice.name .. '\nRestart jdtls to apply (:LspRestart jdtls)', vim.log.levels.INFO)
+    if choice and user_java.set_default_runtime(choice) then
+      vim.notify('Switched active Java runtime to: ' .. choice.name .. ' (' .. choice.path .. ')', vim.log.levels.INFO)
     end
   end)
 end
@@ -623,7 +621,13 @@ function M.on_attach(client, bufnr)
   local builtin = require('telescope.builtin')
   local ok_user_java, user_java = pcall(require, 'user.java')
 
-  buf_map(bufnr, 'n', '<C-]>', vim.lsp.buf.definition, 'Go to Definition')
+  if client.name == 'jdtls' and ok_user_java then
+    buf_map(bufnr, 'n', '<C-]>', function()
+      user_java.smart_goto_definition_or_impl(bufnr)
+    end, 'Go to Implementation (for project interface) or Definition')
+  else
+    buf_map(bufnr, 'n', '<C-]>', vim.lsp.buf.definition, 'Go to Definition')
+  end
   buf_map(bufnr, 'n', 'gd', vim.lsp.buf.definition, 'Go to Definition')
   buf_map(bufnr, 'n', 'gr', function()
     require('telescope.builtin').lsp_references({
@@ -723,6 +727,14 @@ function M.on_attach(client, bufnr)
   if client.name == 'jdtls' then
     require('jdtls').setup_dap({ hotcodereplace = 'auto' })
     attach_java_keymaps(bufnr)
+    if ok_user_java then
+      buf_map(bufnr, 'n', '<M-y>', function()
+        user_java.toggle_interface_implementation(bufnr)
+      end, 'Java: Toggle interface/implementation')
+      buf_map(bufnr, 'n', '<leader>oh', function()
+        user_java.toggle_interface_implementation(bufnr)
+      end, 'Java: Toggle interface/implementation')
+    end
   end
 
   if client.name == 'lua_ls' then

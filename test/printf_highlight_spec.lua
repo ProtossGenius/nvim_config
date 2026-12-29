@@ -58,6 +58,18 @@ assert_pair(
 )
 
 assert_pair(
+  'c printf size_t %zu',
+  { 'printf("Hello, World! %zu\\n", sizeof(int));' },
+  'c',
+  'c',
+  1,
+  '%zu',
+  1,
+  1,
+  'sizeof(int)'
+)
+
+assert_pair(
   'java slf4j',
   { 'log.info("value {} {}", firstValue, secondValue);' },
   'java',

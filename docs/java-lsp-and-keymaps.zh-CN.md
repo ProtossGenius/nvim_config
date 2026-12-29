@@ -17,11 +17,11 @@
 
 现在 Java 里：
 
-- `gd`
-- `<C-]>`
-- `SPC l d`
+- `<C-]>`：若目标是项目内接口（如 `AAAService`）的方法或类型，优先直接跳转到对应的实现类（如 `AAAServiceImpl`）；无实现或非接口目标时回退到定义跳转（`*Mapper.java` 内仍保持与 `*Mapper.xml` 互跳）。
+- `SPC l d` / `gd`：始终走标准 LSP definition（想直接看 `AAAService` 接口定义时按 `SPC l d`）。
+- `<M-y>` / `SPC o h`：在接口与实现类之间双向切换；唯一实现/单接口直接跳转，多接口/多实现弹出悬浮选择框。
 
-都会走 LSP definition。对于 `String`、JAR 里的类、外部依赖类，优先打开源码；如果没有源码，就打开反编译后的 class 内容。
+对于 `String`、JAR 里的类、外部依赖类，优先打开源码；如果没有源码，就打开反编译后的 class 内容。
 
 ### 2.2 Lombok 支持
 
@@ -161,7 +161,7 @@ Buffer 清理保持手动触发：`SPC b c` / `:BufferCleanDeleted` 清理文件
 | `SPC m m` | `make` | `<F6>` |
 | `SPC m t` | `make tests` | `<F8>` |
 | `SPC m d` | `make debug` | `<F9>` |
-| `SPC o h` | C/C++ 头源切换 | `<M-y>` |
+| `SPC o h` | C/C++ 头源切换；Java 接口/实现双向切换（多接口弹窗选择） | `<M-y>` |
 | `SPC o a` | Aerial 大纲开关 | `<leader>a` |
 
 ## 4.5 调试

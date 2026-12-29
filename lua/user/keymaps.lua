@@ -317,15 +317,7 @@ keymap({ 'n', 'x' }, '<leader>/', llm_ask_with_file, { desc = 'Ask with file con
 keymap({ 'n', 'x' }, '<leader>>', llm_ask_with_selection, { desc = 'Ask with selection' })
 keymap({ 'n', 'x' }, '<leader>ot', llm_translate, { desc = 'Translate with LLM' })
 
--- Go plugin mappings (kept for compatibility if vim-go is enabled again)
-keymap('n', '<leader>gs', '<Plug>(go-implements)', { desc = 'Go implements' })
-keymap('n', '<leader>gi', '<Plug>(go-info)', { desc = 'Go info' })
-keymap('n', '<leader>gr', '<Plug>(go-run)', { desc = 'Go run' })
-keymap('n', '<leader>gb', '<Plug>(go-build)', { desc = 'Go build' })
-keymap('n', '<leader>gt', '<Plug>(go-test)', { desc = 'Go test' })
-keymap('n', '<leader>rn', '<Plug>(go-rename)', { desc = 'Go rename' })
-
--- C/C++ Macro Expansion
+-- C/C++ Macro Expansion & Header/Source Toggle
 vim.api.nvim_create_autocmd("FileType", {
   pattern = { "c", "cpp" },
   callback = function()
@@ -349,7 +341,7 @@ vim.api.nvim_create_autocmd("FileType", {
       require('user.util').expand_macro()
     end, { buffer = true, desc = 'Expand macro' })
 
-    vim.keymap.set('n', '<leader>rn', vim.lsp.buf.rename, { desc = "LSP 重命名" })
+    vim.keymap.set('n', '<leader>rn', vim.lsp.buf.rename, { buffer = true, desc = "LSP 重命名" })
     vim.keymap.set('n', ',mm', function()
       require('user.util').expand_macro()
     end, { buffer = true, desc = 'Expand macro' })

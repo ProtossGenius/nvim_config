@@ -1,10 +1,13 @@
 local M = {}
 
 local uv = vim.uv or vim.loop
-local output_buf = nil
-local output_win = nil
+local SCRATCH_STEM = '__NvimScratchpad_7xQ9__'
+local SCRATCH_GITIGNORE_PATTERN = SCRATCH_STEM .. '*'
 local OUTPUT_START_MARKER = '============ output start ==============='
 local OUTPUT_END_MARKER = '============ output end ================='
+
+M.SCRATCH_STEM = SCRATCH_STEM
+M.SCRATCH_GITIGNORE_PATTERN = SCRATCH_GITIGNORE_PATTERN
 
 local function normalize(path)
   if not path or path == '' then
@@ -174,7 +177,7 @@ local function get_scratch_template(bufnr, current_path, filetype)
 
   if filetype == 'java' then
     local package = get_java_package(bufnr, current_path)
-    local file_path = vim.fs.joinpath(dir, 'Scratchpad.java')
+    local file_path = vim.fs.joinpath(dir, SCRATCH_STEM .. '.java')
     local template = {
       '// [快捷键]: 在 Normal 模式下按 <leader>r 或 <CR> 快速编译并运行该代码片段！',
       'package ' .. package .. ';',
@@ -182,7 +185,7 @@ local function get_scratch_template(bufnr, current_path, filetype)
       'import java.math.*;',
       'import java.time.*;',
       '',
-      'public class Scratchpad {',
+      'public class ' .. SCRATCH_STEM .. ' {',
       '    public static void main(String[] args) {',
       '        // 在此编写 Java 临时验证代码 (例如 List.of("A", "B").getLast())',
       '        ',
@@ -191,7 +194,7 @@ local function get_scratch_template(bufnr, current_path, filetype)
     }
     return file_path, template, 10
   elseif filetype == 'cpp' then
-    local file_path = vim.fs.joinpath(dir, 'scratchpad.cpp')
+    local file_path = vim.fs.joinpath(dir, SCRATCH_STEM .. '.cpp')
     local template = {
       '// [快捷键]: 在 Normal 模式下按 <leader>r 或 <CR> 快速编译并运行该代码片段！',
       '#include <iostream>',
@@ -210,7 +213,7 @@ local function get_scratch_template(bufnr, current_path, filetype)
     }
     return file_path, template, 12
   elseif filetype == 'go' then
-    local file_path = vim.fs.joinpath(dir, 'scratchpad.go')
+    local file_path = vim.fs.joinpath(dir, SCRATCH_STEM .. '.go')
     local template = {
       '// [快捷键]: 在 Normal 模式下按 <leader>r 或 <CR> 快速编译并运行该代码片段！',
       'package main',
@@ -228,7 +231,7 @@ local function get_scratch_template(bufnr, current_path, filetype)
     }
     return file_path, template, 12
   elseif filetype == 'rust' then
-    local file_path = vim.fs.joinpath(dir, 'scratchpad.rs')
+    local file_path = vim.fs.joinpath(dir, SCRATCH_STEM .. '.rs')
     local template = {
       '// [快捷键]: 在 Normal 模式下按 <leader>r 或 <CR> 快速编译并运行该代码片段！',
       'fn main() {',
@@ -242,7 +245,89 @@ local function get_scratch_template(bufnr, current_path, filetype)
   return nil, nil, nil
 end
 
+local function is_scratchpad_in_gitignore_lines(lines, scratch_filename)
+  for _, raw in ipairs(lines or {}) do
+    local trimmed = vim.trim(raw)
+    if trimmed ~= '' and not vim.startswith(trimmed, '#') then
+      if trimmed == SCRATCH_GITIGNORE_PATTERN
+        or trimmed == '**/' .. SCRATCH_GITIGNORE_PATTERN
+        or trimmed == '*' .. SCRATCH_STEM .. '*'
+        or trimmed == scratch_filename
+        or trimmed == '**/' .. scratch_filename
+      then
+        return true
+      end
+    end
+  end
+  return false
+end
+
+function M.ensure_gitignore_excluded(scratch_path)
+  local project = require('user.project')
+  local root = project.root(scratch_path)
+  if not root or root == '' then
+    return false
+  end
+
+  local stat = uv.fs_stat(root)
+  if not stat or stat.type ~= 'directory' then
+    return false
+  end
+
+  local gitignore_path = vim.fs.joinpath(root, '.gitignore')
+  local scratch_filename = vim.fn.fnamemodify(scratch_path, ':t')
+  local lines = {}
+  if is_file(gitignore_path) then
+    local ok, existing = pcall(vim.fn.readfile, gitignore_path)
+    if ok and type(existing) == 'table' then
+      lines = existing
+    end
+  end
+
+  if is_scratchpad_in_gitignore_lines(lines, scratch_filename) then
+    return true
+  end
+
+  -- Also check git check-ignore if inside an initialized git worktree
+  if uv.fs_stat(vim.fs.joinpath(root, '.git')) and vim.fn.executable('git') == 1 then
+    vim.fn.system({ 'git', '-C', root, 'check-ignore', '-q', scratch_path })
+    if vim.v.shell_error == 0 then
+      return true
+    end
+  end
+
+  if #lines > 0 and lines[#lines] ~= '' then
+    table.insert(lines, SCRATCH_GITIGNORE_PATTERN)
+  else
+    table.insert(lines, SCRATCH_GITIGNORE_PATTERN)
+  end
+  pcall(vim.fn.writefile, lines, gitignore_path)
+  return true
+end
+
+local function cleanup_scratch_files(scratch_path, filetype)
+  if not scratch_path or scratch_path == '' then
+    return
+  end
+  pcall(os.remove, scratch_path)
+
+  if filetype == 'java' then
+    local dir = vim.fn.fnamemodify(scratch_path, ':h')
+    local class_glob = vim.fs.joinpath(dir, SCRATCH_STEM .. '*.class')
+    for _, cls_file in ipairs(vim.fn.glob(class_glob, true, true)) do
+      pcall(os.remove, cls_file)
+    end
+  elseif filetype == 'cpp' then
+    local bin = scratch_path:gsub('%.cpp$', '_bin')
+    pcall(os.remove, bin)
+  elseif filetype == 'rust' then
+    local bin = scratch_path:gsub('%.rs$', '_bin')
+    pcall(os.remove, bin)
+  end
+end
+
 local function ensure_scratch_file(path, template)
+  M.ensure_gitignore_excluded(path)
   local stat = uv.fs_stat(path)
   if stat then
     return stat.type == 'file'
@@ -401,6 +486,25 @@ function M.open_scratchpad()
   -- 设置光标默认在 main 函数内部
   vim.api.nvim_win_set_cursor(winid, { cursor_row, 8 })
 
+  local cleaned_up = false
+  local function do_cleanup()
+    if cleaned_up then
+      return
+    end
+    cleaned_up = true
+    cleanup_scratch_files(scratch_path, filetype)
+  end
+
+  local function close_scratchpad()
+    if vim.api.nvim_win_is_valid(winid) then
+      pcall(vim.api.nvim_win_close, winid, true)
+    end
+    if vim.api.nvim_buf_is_valid(scratch_buf) then
+      pcall(vim.api.nvim_buf_delete, scratch_buf, { force = true })
+    end
+    do_cleanup()
+  end
+
   -- 配置快捷键以快速运行和关闭
   local map_opts = { buffer = scratch_buf, silent = true }
   vim.keymap.set('n', '<leader>r', function()
@@ -411,27 +515,19 @@ function M.open_scratchpad()
     run_scratchpad(scratch_buf, scratch_path, filetype)
   end, vim.tbl_extend('force', map_opts, { desc = 'Scratchpad: 运行验证代码' }))
 
-  vim.keymap.set('n', 'q', function()
-    vim.api.nvim_win_close(winid, true)
-  end, vim.tbl_extend('force', map_opts, { desc = 'Scratchpad: 关闭窗口' }))
+  vim.keymap.set('n', 'q', close_scratchpad, vim.tbl_extend('force', map_opts, { desc = 'Scratchpad: 关闭窗口并删除临时文件' }))
 
-  vim.keymap.set('n', '<ESC>', function()
-    vim.api.nvim_win_close(winid, true)
-  end, vim.tbl_extend('force', map_opts, { desc = 'Scratchpad: 关闭窗口' }))
+  vim.keymap.set('n', '<ESC>', close_scratchpad, vim.tbl_extend('force', map_opts, { desc = 'Scratchpad: 关闭窗口并删除临时文件' }))
 
-  -- 关闭时自动清理临时生成的可执行文件
-  vim.api.nvim_create_autocmd('BufWipeout', {
+  -- 关闭或退出 Neovim 时自动删除临时源码文件与编译产物
+  vim.api.nvim_create_autocmd({ 'BufWipeout', 'VimLeavePre' }, {
     buffer = scratch_buf,
     once = true,
-    callback = function()
-      if filetype == 'cpp' then
-        local bin = scratch_path:gsub('%.cpp$', '_bin')
-        pcall(os.remove, bin)
-      elseif filetype == 'rust' then
-        local bin = scratch_path:gsub('%.rs$', '_bin')
-        pcall(os.remove, bin)
-      end
-    end
+    callback = do_cleanup,
+  })
+  vim.api.nvim_create_autocmd('VimLeavePre', {
+    once = true,
+    callback = do_cleanup,
   })
 end
 
